@@ -51,6 +51,86 @@ pub trait MemoryBackend: Send + Sync {
     fn get_entry(&self, conn: &Connection, key: &str) -> Result<Option<WorkingMemoryEntry>>;
     fn list_entries(&self, conn: &Connection) -> Result<Vec<WorkingMemoryEntry>>;
     fn delete_entry(&self, conn: &Connection, key: &str) -> Result<()>;
+
+    /// Search entries by relevance. Backends with native indexes (such as FTS5)
+    /// override this to query their index directly instead of scanning all rows.
+    fn search_entries(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkingMemoryEntry>> {
+        let max_results = limit.max(1);
+        let entries = self.list_entries(conn)?;
+        Ok(rank_entries_lexical(query, entries, max_results))
+    }
+}
+
+/// Token- and phrase-aware lexical ranking with newest-first recency tiebreak.
+pub(crate) fn rank_entries_lexical(
+    query: &str,
+    mut entries: Vec<WorkingMemoryEntry>,
+    limit: usize,
+) -> Vec<WorkingMemoryEntry> {
+    let max_results = limit.max(1);
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() {
+        entries.truncate(max_results);
+        return entries;
+    }
+
+    let query_lower = trimmed_query.to_ascii_lowercase();
+    let query_tokens: Vec<String> = query_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let mut ranked = entries
+        .into_iter()
+        .filter_map(|entry| {
+            let key_lower = entry.key.to_ascii_lowercase();
+            let content_lower = entry.content.to_ascii_lowercase();
+            let key_words: std::collections::HashSet<&str> = key_lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let content_words: std::collections::HashSet<&str> = content_lower
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+
+            let mut score: i32 = 0;
+            if key_lower.contains(&query_lower) {
+                score += 6;
+            }
+            if content_lower.contains(&query_lower) {
+                score += 5;
+            }
+            for token in &query_tokens {
+                if key_words.contains(token.as_str()) {
+                    score += 4;
+                } else if key_lower.contains(token.as_str()) {
+                    score += 2;
+                }
+                if content_words.contains(token.as_str()) {
+                    score += 2;
+                } else if content_lower.contains(token.as_str()) {
+                    score += 1;
+                }
+            }
+
+            (score > 0).then_some((score, entry))
+        })
+        .collect::<Vec<_>>();
+
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+            .then_with(|| a.1.key.cmp(&b.1.key))
+    });
+    ranked.truncate(max_results);
+    ranked.into_iter().map(|(_, entry)| entry).collect()
 }
 
 /// Baseline KV memory backend that preserves current behavior.

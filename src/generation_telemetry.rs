@@ -327,10 +327,12 @@ impl TokenNoveltyTracker {
         };
         let surprisal_score = token
             .logprob
+            .filter(|v| v.is_finite())
             .map(|value| (-value / 5.0).clamp(0.0, 1.0))
             .unwrap_or(frequency_novelty);
         let entropy_score = token
             .entropy
+            .filter(|v| v.is_finite())
             .map(|value| (value / 1.75).clamp(0.0, 1.0))
             .unwrap_or(0.0);
         let repeat_penalty = self

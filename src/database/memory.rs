@@ -373,65 +373,17 @@ impl AgentDatabase {
         self.memory_backend.list_entries(&conn)
     }
 
-    /// Search working memory entries using a simple relevance rank over key/content text.
+    /// Search working memory entries using the active MemoryBackend's search engine.
     pub fn search_working_memory(
         &self,
         query: &str,
         limit: usize,
     ) -> Result<Vec<WorkingMemoryEntry>> {
-        let max_results = limit.max(1);
-        let trimmed_query = query.trim();
-        let mut entries = self.get_all_working_memory()?;
-        if trimmed_query.is_empty() {
-            entries.truncate(max_results);
-            return Ok(entries);
-        }
-
-        let query_lower = trimmed_query.to_ascii_lowercase();
-        let terms: Vec<&str> = query_lower
-            .split_whitespace()
-            .filter(|t| !t.is_empty())
-            .collect();
-
-        let mut ranked = entries
-            .into_iter()
-            .filter_map(|entry| {
-                let key_lower = entry.key.to_ascii_lowercase();
-                let content_lower = entry.content.to_ascii_lowercase();
-
-                let mut score: i32 = 0;
-                if key_lower.contains(&query_lower) {
-                    score += 6;
-                }
-                if content_lower.contains(&query_lower) {
-                    score += 5;
-                }
-                for term in &terms {
-                    if key_lower.contains(term) {
-                        score += 3;
-                    }
-                    if content_lower.contains(term) {
-                        score += 1;
-                    }
-                }
-
-                if score > 0 {
-                    Some((score, entry))
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>();
-
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
-        });
-        ranked.truncate(max_results);
-        Ok(ranked.into_iter().map(|(_, entry)| entry).collect())
+        let conn = self.lock_conn()?;
+        self.memory_backend.search_entries(&conn, query, limit.max(1))
     }
 
-    /// Append one line to today's activity log in working memory.
+    /// Append one line atomically to today's activity log in working memory.
     pub fn append_daily_activity_log(&self, entry: &str) -> Result<()> {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
@@ -442,8 +394,11 @@ impl AgentDatabase {
         let now = Utc::now();
         let day_key = format!("activity-log-{}", now.format("%Y-%m-%d"));
         let line = format!("- [{} UTC] {}", now.format("%H:%M:%S"), trimmed);
+
+        let conn = self.lock_conn()?;
         let existing = self
-            .get_working_memory(&day_key)?
+            .memory_backend
+            .get_entry(&conn, &day_key)?
             .map(|item| item.content)
             .unwrap_or_default();
 
@@ -457,7 +412,7 @@ impl AgentDatabase {
             format!("{}\n{}", existing.trim_end(), line)
         };
 
-        self.set_working_memory(&day_key, &merged)
+        self.memory_backend.set_entry(&conn, &day_key, &merged)
     }
 
     /// Delete a working memory entry
@@ -466,19 +421,32 @@ impl AgentDatabase {
         self.memory_backend.delete_entry(&conn, key)
     }
 
-    /// Get working memory as a formatted string for inclusion in context
+    /// Get working memory as a bounded formatted string for inclusion in context.
     pub fn get_working_memory_context(&self) -> Result<String> {
+        const MAX_CONTEXT_CHARS: usize = 12_000;
         let entries = self.get_all_working_memory()?;
         if entries.is_empty() {
             return Ok(String::new());
         }
 
+        // Prioritize durable notes before high-churn daily activity logs.
+        let (durable, activity): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .filter(|e| !e.content.trim().is_empty() && !is_session_handoff_entry(&e.key))
+            .partition(|e| !e.key.starts_with("activity-log-"));
+
         let mut context = String::from("## Your Working Memory (Notes to Self)\n\n");
-        for entry in entries {
-            if is_session_handoff_entry(&entry.key) {
-                continue;
-            }
+        let mut appended = 0usize;
+        for entry in durable.into_iter().chain(activity.into_iter().take(2)) {
             context.push_str(&format!("### {}\n{}\n\n", entry.key, entry.content));
+            appended += 1;
+            if context.chars().count() >= MAX_CONTEXT_CHARS {
+                context = truncate_for_db_digest(&context, MAX_CONTEXT_CHARS);
+                break;
+            }
+        }
+        if appended == 0 {
+            return Ok(String::new());
         }
         Ok(context)
     }
@@ -517,14 +485,14 @@ impl AgentDatabase {
         let mut context = String::from("## Your Working Memory (Notes to Self)\n\n");
         let mut appended = 0usize;
 
-        for entry in entries {
-            if entry.content.trim().is_empty() {
-                continue;
-            }
-            if is_session_handoff_entry(&entry.key) {
-                continue;
-            }
+        // Always render durable notes first so high-churn daily activity logs
+        // cannot crowd out lasting notes within max_chars.
+        let (durable, activity): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .filter(|entry| !entry.content.trim().is_empty() && !is_session_handoff_entry(&entry.key))
+            .partition(|entry| !entry.key.starts_with("activity-log-"));
 
+        for entry in durable.into_iter().chain(activity.into_iter()) {
             if entry.key.starts_with("activity-log-") {
                 if !include_activity {
                     continue;

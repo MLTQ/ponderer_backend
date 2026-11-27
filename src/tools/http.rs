@@ -9,10 +9,8 @@ use reqwest::{Method, Url};
 use serde_json::{json, Value};
 use std::cmp::min;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
-
-use crate::http_client::build_http_client_with_timeout;
 
 use super::safety::{detect_leaks, SafetyVerdict};
 use super::{Tool, ToolCategory, ToolContext, ToolOutput};
@@ -21,6 +19,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 
 pub struct HttpFetchTool;
 
@@ -72,10 +71,6 @@ impl Tool for HttpFetchTool {
                 "max_response_bytes": {
                     "type": "integer",
                     "description": "Maximum response bytes captured (default 65536, max 524288)"
-                },
-                "allow_private_hosts": {
-                    "type": "boolean",
-                    "description": "Allow localhost/private IP destinations (default false)"
                 }
             },
             "required": ["url"]
@@ -136,10 +131,8 @@ impl Tool for HttpFetchTool {
             .map(|v| v as usize)
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES)
             .clamp(1, MAX_MAX_RESPONSE_BYTES);
-        let allow_private_hosts = params
-            .get("allow_private_hosts")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        // Never allow LLM-supplied arguments to bypass private-host SSRF protection.
+        let allow_private_hosts = false;
 
         let headers = match parse_headers(params.get("headers")) {
             Ok(headers) => headers,
@@ -165,32 +158,104 @@ impl Tool for HttpFetchTool {
             );
         }
 
-        match validate_destination_safety(&url, allow_private_hosts).await {
-            Ok(extra_warnings) => warnings.extend(extra_warnings),
-            Err(reason) => return Ok(ToolOutput::Error(reason)),
-        }
-
         if let Err(reason) =
             check_outbound_for_leaks(&url, &headers, body_text.as_deref(), body_json.as_ref())
         {
             return Ok(ToolOutput::Error(reason));
         }
 
-        let client = build_http_client_with_timeout(Some(Duration::from_secs(timeout_secs)));
+        // Follow redirects manually so every hop is re-validated against SSRF rules and DNS-pinned.
+        let mut current_url = url.clone();
+        let mut current_method = method.clone();
+        let mut current_headers = headers.clone();
+        let mut send_body = true;
+        let mut response = {
+            let mut hops = 0usize;
+            loop {
+                let pinned_addrs =
+                    match validate_and_resolve_destination(&current_url, allow_private_hosts).await
+                    {
+                        Ok(addrs) => addrs,
+                        Err(reason) => return Ok(ToolOutput::Error(reason)),
+                    };
 
-        let mut req = client.request(method.clone(), url.clone());
-        for (key, value) in &headers {
-            req = req.header(key, value);
-        }
-        if let Some(body) = body_text.as_ref() {
-            req = req.body(body.clone());
-        } else if let Some(body) = body_json.as_ref() {
-            req = req.json(body);
-        }
+                let client = match build_pinned_http_client(
+                    &current_url,
+                    &pinned_addrs,
+                    Duration::from_secs(timeout_secs),
+                ) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Ok(ToolOutput::Error(format!(
+                            "Failed to initialize HTTP client: {}",
+                            e
+                        )))
+                    }
+                };
 
-        let mut response = match req.send().await {
-            Ok(resp) => resp,
-            Err(e) => return Ok(ToolOutput::Error(format!("HTTP request failed: {}", e))),
+                let mut req = client.request(current_method.clone(), current_url.clone());
+                for (key, value) in &current_headers {
+                    req = req.header(key, value);
+                }
+                if send_body {
+                    if let Some(body) = body_text.as_ref() {
+                        req = req.body(body.clone());
+                    } else if let Some(body) = body_json.as_ref() {
+                        req = req.json(body);
+                    }
+                }
+
+                let resp = match req.send().await {
+                    Ok(resp) => resp,
+                    Err(e) => return Ok(ToolOutput::Error(format!("HTTP request failed: {}", e))),
+                };
+
+                if resp.status().is_redirection() {
+                    if let Some(location) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        if hops >= MAX_REDIRECT_HOPS {
+                            return Ok(ToolOutput::Error(format!(
+                                "Too many redirects (max {})",
+                                MAX_REDIRECT_HOPS
+                            )));
+                        }
+                        let next_url = match current_url.join(location) {
+                            Ok(u) => u,
+                            Err(e) => {
+                                return Ok(ToolOutput::Error(format!(
+                                    "Invalid redirect URL '{}': {}",
+                                    location, e
+                                )))
+                            }
+                        };
+                        if !matches!(next_url.scheme(), "http" | "https") {
+                            return Ok(ToolOutput::Error(
+                                "Blocked redirect to non-HTTP(S) scheme".to_string(),
+                            ));
+                        }
+                        if next_url.origin() != current_url.origin() {
+                            current_headers.retain(|k, _| {
+                                !k.eq_ignore_ascii_case("authorization")
+                                    && !k.eq_ignore_ascii_case("cookie")
+                            });
+                        }
+                        if matches!(resp.status().as_u16(), 301 | 302 | 303)
+                            && current_method != Method::GET
+                        {
+                            current_method = Method::GET;
+                            send_body = false;
+                        }
+                        current_url = next_url;
+                        hops += 1;
+                        continue;
+                    }
+                }
+
+                break resp;
+            }
         };
 
         let status = response.status();
@@ -284,18 +349,39 @@ fn parse_headers(value: Option<&Value>) -> std::result::Result<BTreeMap<String, 
     Ok(headers)
 }
 
-async fn validate_destination_safety(
+fn build_pinned_http_client(
+    url: &Url,
+    pinned_addrs: &[SocketAddr],
+    timeout: Duration,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy();
+    if let Some(host) = url.host_str() {
+        if host.parse::<IpAddr>().is_err() && !pinned_addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, pinned_addrs);
+        }
+    }
+    builder.build()
+}
+
+async fn validate_and_resolve_destination(
     url: &Url,
     allow_private_hosts: bool,
-) -> std::result::Result<Vec<String>, String> {
+) -> std::result::Result<Vec<SocketAddr>, String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "URL is missing a host".to_string())?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(80);
+
     if allow_private_hosts {
         return Ok(Vec::new());
     }
 
-    let host = url
-        .host_str()
-        .ok_or_else(|| "URL is missing a host".to_string())?;
-    let host_lower = host.to_ascii_lowercase();
+    let host_lower = host_unbracketed.to_ascii_lowercase();
     if host_lower == "localhost"
         || host_lower.ends_with(".localhost")
         || host_lower.ends_with(".local")
@@ -303,41 +389,47 @@ async fn validate_destination_safety(
         return Err(format!("Blocked local/private host '{}'", host));
     }
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host_unbracketed.parse::<IpAddr>() {
         if is_private_or_local_ip(ip) {
             return Err(format!("Blocked private/local IP destination '{}'", host));
         }
-        return Ok(Vec::new());
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let port = url.port_or_known_default().unwrap_or(80);
-    let mut warnings = Vec::new();
-    match tokio::net::lookup_host((host, port)).await {
-        Ok(resolved) => {
-            for addr in resolved {
-                if is_private_or_local_ip(addr.ip()) {
-                    return Err(format!(
-                        "Blocked destination '{}' resolved to private/local address {}",
-                        host,
-                        addr.ip()
-                    ));
-                }
-            }
-        }
-        Err(e) => {
-            warnings.push(format!(
-                "Could not pre-resolve host '{}' for private-IP validation ({}).",
+    // Fail closed on DNS errors and return resolved addresses to pin in reqwest (blocks DNS rebinding).
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host_unbracketed, port))
+        .await
+        .map_err(|e| {
+            format!(
+                "Blocked destination '{}': DNS resolution failed ({})",
                 host, e
+            )
+        })?
+        .collect();
+    if resolved.is_empty() {
+        return Err(format!(
+            "Blocked destination '{}': DNS resolution returned no addresses",
+            host
+        ));
+    }
+    for addr in &resolved {
+        if is_private_or_local_ip(addr.ip()) {
+            return Err(format!(
+                "Blocked destination '{}' resolved to private/local address {}",
+                host,
+                addr.ip()
             ));
         }
     }
 
-    Ok(warnings)
+    Ok(resolved)
 }
 
 fn is_private_or_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64; // 100.64.0.0/10
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -345,8 +437,12 @@ fn is_private_or_local_ip(ip: IpAddr) -> bool {
                 || v4.is_documentation()
                 || v4.is_unspecified()
                 || v4.is_multicast()
+                || is_cgnat
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -399,7 +495,40 @@ mod tests {
         assert!(is_private_or_local_ip("127.0.0.1".parse().unwrap()));
         assert!(is_private_or_local_ip("10.0.0.1".parse().unwrap()));
         assert!(is_private_or_local_ip("192.168.1.4".parse().unwrap()));
+        assert!(is_private_or_local_ip("100.64.0.1".parse().unwrap()));
         assert!(is_private_or_local_ip("::1".parse().unwrap()));
+        assert!(is_private_or_local_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_local_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
+    }
+
+    #[tokio::test]
+    async fn llm_cannot_bypass_private_host_guard_via_parameter() {
+        let tool = HttpFetchTool::new();
+        assert!(tool.parameters_schema()["properties"]["allow_private_hosts"].is_null());
+        let ctx = ToolContext {
+            working_directory: "/tmp".into(),
+            username: "test".into(),
+            conversation_id: None,
+            autonomous: false,
+            auto_approve_local: false,
+            allowed_tools: None,
+            disallowed_tools: Vec::new(),
+            outbound_action_rate_limit: None,
+            generation_observer: None,
+        };
+        let out = tool
+            .execute(
+                json!({"url": "http://127.0.0.1:8787/v1/health", "allow_private_hosts": true}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        match out {
+            ToolOutput::Error(msg) => assert!(msg.contains("Blocked"), "got: {msg}"),
+            other => panic!("expected blocked error, got {other:?}"),
+        }
     }
 
     #[test]

@@ -367,7 +367,7 @@ impl RuntimeProcessPluginBundle {
 
         self.default_setting_value("enabled")
             .and_then(|value| value.as_bool())
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     fn default_setting_value(&self, key: &str) -> Option<Value> {

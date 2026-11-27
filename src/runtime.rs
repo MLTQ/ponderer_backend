@@ -117,6 +117,7 @@ impl BackendRuntimeBuilder {
             tool_registry.clone(),
             process_registry.clone(),
             self.event_tx.clone(),
+            ui_database.clone(),
         ))?;
 
         let mut manifests = vec![builtin_core_manifest()];
@@ -188,6 +189,7 @@ async fn supervise_agent_loop(
 ) {
     let mut consecutive_exits = 0_u64;
     loop {
+        let generation_started_at = std::time::Instant::now();
         supervisor.mark_generation_started();
         reconcile_runtime_plugins_once(
             agent.clone(),
@@ -212,7 +214,11 @@ async fn supervise_agent_loop(
         let error = describe_agent_loop_exit(outcome);
         supervisor.mark_generation_exited(error.clone());
 
-        consecutive_exits = consecutive_exits.saturating_add(1);
+        if generation_started_at.elapsed() >= Duration::from_secs(60) {
+            consecutive_exits = 1;
+        } else {
+            consecutive_exits = consecutive_exits.saturating_add(1);
+        }
         let backoff = agent_restart_backoff(consecutive_exits);
         tracing::error!(
             error = %error,
@@ -335,6 +341,7 @@ async fn register_builtin_core_tools(
     tool_registry: Arc<ToolRegistry>,
     process_registry: Arc<ProcessRegistry>,
     event_tx: Sender<AgentEvent>,
+    shared_db: Option<Arc<AgentDatabase>>,
 ) -> Result<()> {
     use crate::tools::{
         files::{ListDirectoryTool, PatchFileTool, ReadFileTool, WriteFileTool},
@@ -377,19 +384,23 @@ async fn register_builtin_core_tools(
         .register(Arc::new(CaptureCameraSnapshotTool::new()))
         .await;
     tool_registry
-        .register(Arc::new(MemorySearchTool::new()))
+        .register(Arc::new(MemorySearchTool::with_database(shared_db.clone())))
         .await;
     tool_registry
-        .register(Arc::new(MemoryWriteTool::new()))
+        .register(Arc::new(MemoryWriteTool::with_database(shared_db.clone())))
         .await;
     tool_registry
-        .register(Arc::new(WriteSessionHandoffTool::new()))
+        .register(Arc::new(WriteSessionHandoffTool::with_database(
+            shared_db.clone(),
+        )))
         .await;
     tool_registry
-        .register(Arc::new(PrivateChatModeTool::new()))
+        .register(Arc::new(PrivateChatModeTool::with_database(
+            shared_db.clone(),
+        )))
         .await;
     tool_registry
-        .register(Arc::new(ScratchNoteTool::new()))
+        .register(Arc::new(ScratchNoteTool::with_database(shared_db)))
         .await;
     tool_registry.register(Arc::new(HttpFetchTool::new())).await;
     tool_registry

@@ -192,45 +192,60 @@ fn parse_wpp_format(content: &str) -> Result<ParsedCharacter> {
     let mut description = String::new();
     let mut mind_traits = Vec::new();
 
-    // Extract character name
-    if let Some(start) = content.find(r#"character("#) {
-        let after_start = &content[start + 11..];
-        if let Some(end) = after_start.find('"') {
-            name = after_start[..end].to_string();
+    // Extract character name: character("Name")
+    if let Some(after_start) = content
+        .find("character(")
+        .and_then(|start| content.get(start + "character(".len()..))
+    {
+        if let Some(open_q) = after_start.find('"') {
+            if let Some(rest) = after_start.get(open_q + 1..) {
+                if let Some(close_q) = rest.find('"') {
+                    name = rest[..close_q].to_string();
+                }
+            }
         }
     }
 
-    // Extract personality
-    if let Some(start) = content.find(r#"Personality("#) {
-        let after_start = &content[start + 13..];
+    // Extract personality: Personality("friendly", "curious")
+    if let Some(after_start) = content
+        .find("Personality(")
+        .and_then(|start| content.get(start + "Personality(".len()..))
+    {
         if let Some(end) = after_start.find(')') {
             let traits_str = &after_start[..end];
             personality_traits = traits_str
                 .split(',')
                 .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
                 .collect();
         }
     }
 
-    // Extract mind
-    if let Some(start) = content.find(r#"Mind("#) {
-        let after_start = &content[start + 6..];
+    // Extract mind: Mind("analytical", "empathetic")
+    if let Some(after_start) = content
+        .find("Mind(")
+        .and_then(|start| content.get(start + "Mind(".len()..))
+    {
         if let Some(end) = after_start.find(')') {
             let traits_str = &after_start[..end];
             mind_traits = traits_str
                 .split(',')
                 .map(|s| s.trim().trim_matches('"').to_string())
+                .filter(|s| !s.is_empty())
                 .collect();
         }
     }
 
-    // Extract description
-    if let Some(start) = content.find(r#"Description("#) {
-        let after_start = &content[start + 13..];
-        if let Some(end) = after_start.find('"') {
-            let after_quote = &after_start[end + 1..];
-            if let Some(end_quote) = after_quote.find('"') {
-                description = after_quote[..end_quote].to_string();
+    // Extract description: Description("A friendly AI assistant")
+    if let Some(after_start) = content
+        .find("Description(")
+        .and_then(|start| content.get(start + "Description(".len()..))
+    {
+        if let Some(open_q) = after_start.find('"') {
+            if let Some(after_quote) = after_start.get(open_q + 1..) {
+                if let Some(end_quote) = after_quote.find('"') {
+                    description = after_quote[..end_quote].to_string();
+                }
             }
         }
     }
@@ -361,5 +376,24 @@ mod tests {
         bytes.extend_from_slice(b"tEXt");
         bytes.extend_from_slice(&[0; 4]);
         assert!(extract_png_text_chunk(&bytes, "chara").is_err());
+    }
+
+    #[test]
+    fn wpp_parser_extracts_description_and_handles_truncated_utf8_safely() {
+        let valid = r#"[character("Pip"){
+            Personality("curious", "warm")
+            Mind("thoughtful")
+            Description("A friendly digital buddy")
+        }]"#;
+        let parsed = parse_wpp_format(valid).unwrap();
+        assert_eq!(parsed.name, "Pip");
+        assert_eq!(parsed.description, "A friendly digital buddy");
+        assert!(parsed.personality.contains("curious"));
+        assert!(parsed.personality.contains("thoughtful"));
+
+        // Must not panic on truncated markers or multi-byte UTF-8 right after '('
+        assert!(parse_wpp_format("character(").is_err());
+        assert!(parse_wpp_format("character(é").is_err());
+        assert!(parse_wpp_format("Description(é").is_err());
     }
 }

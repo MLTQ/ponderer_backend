@@ -231,10 +231,12 @@ fn select_verified_response(message: Message) -> Result<Message> {
         if visible.eq_ignore_ascii_case("thinking:") {
             anyhow::bail!("The model returned only a thinking label, not an answer.");
         }
-        if visible.starts_with("<tool_call>")
+        let unparsed_tool_call = visible.starts_with("<tool_call>")
             || visible.starts_with("<function=")
-            || (visible.contains("<tool_call>") && visible.contains("<function="))
-        {
+            || (!visible.contains("```")
+                && visible.contains("<tool_call>")
+                && visible.contains("<function="));
+        if unparsed_tool_call {
             anyhow::bail!("The provider returned an unparsed tool call instead of structured tool_calls. Check its tool-capable chat template.");
         }
     }
@@ -561,11 +563,41 @@ impl AgenticLoop {
                             tracing::info!("Agentic loop cancelled before tool execution");
                             return Ok(self.cancelled_result(iterations, tool_calls_made));
                         }
-                        let arguments: serde_json::Value =
-                            serde_json::from_str(&tc.function.arguments).unwrap_or_else(|e| {
-                                tracing::warn!("Failed to parse tool arguments as JSON: {}", e);
-                                serde_json::json!({})
-                            });
+                        let arguments: serde_json::Value = match serde_json::from_str(
+                            &tc.function.arguments,
+                        ) {
+                            Ok(val) => val,
+                            Err(e) => {
+                                tracing::warn!(
+                                    "Failed to parse tool arguments for '{}' as JSON: {}",
+                                    tc.function.name,
+                                    e
+                                );
+                                let output = ToolOutput::Error(format!(
+                                    "Invalid JSON arguments for tool '{}': {}. Provide a valid JSON object.",
+                                    tc.function.name, e
+                                ));
+                                let record = ToolCallRecord {
+                                    tool_name: tc.function.name.clone(),
+                                    arguments: serde_json::Value::String(
+                                        tc.function.arguments.clone(),
+                                    ),
+                                    output: output.clone(),
+                                };
+                                if let Some(callback) = on_tool_event {
+                                    callback(&record);
+                                }
+                                tool_calls_made.push(record);
+                                stopping_repetition |= repeated_tool_work(&tool_calls_made);
+                                messages.push(Message {
+                                    role: "tool".to_string(),
+                                    content: Some(output.to_llm_string()),
+                                    tool_calls: None,
+                                    tool_call_id: Some(tc.id.clone()),
+                                });
+                                continue;
+                            }
+                        };
 
                         // A handoff is one write per pass, even if the provider
                         // returns duplicate calls in the same assistant message.
@@ -624,12 +656,14 @@ impl AgenticLoop {
 
                         let result = self.registry.execute_call(&call, tool_ctx).await;
 
-                        // Run output through safety pipeline
+                        // Run output through safety pipeline (also redacting blocked outputs in event records)
+                        let mut blocked_reason: Option<String> = None;
                         let safe_output = match &result.output {
                             ToolOutput::Text(text) => {
                                 match safety::check_output(&tc.function.name, text) {
                                     Ok(sanitized) => sanitized,
                                     Err(reason) => {
+                                        blocked_reason = Some(reason.clone());
                                         format!("[BLOCKED] {}", reason)
                                     }
                                 }
@@ -639,16 +673,30 @@ impl AgenticLoop {
                                     .unwrap_or_else(|_| val.to_string());
                                 match safety::check_output(&tc.function.name, &text) {
                                     Ok(sanitized) => sanitized,
-                                    Err(reason) => format!("[BLOCKED] {}", reason),
+                                    Err(reason) => {
+                                        blocked_reason = Some(reason.clone());
+                                        format!("[BLOCKED] {}", reason)
+                                    }
                                 }
                             }
+                            ToolOutput::Error(err) => match safety::detect_leaks(err) {
+                                safety::SafetyVerdict::Block(reason) => {
+                                    blocked_reason = Some(reason.clone());
+                                    format!("[BLOCKED] {}", reason)
+                                }
+                                _ => result.output.to_llm_string(),
+                            },
                             other => other.to_llm_string(),
                         };
 
+                        let recorded_output = match blocked_reason {
+                            Some(reason) => ToolOutput::Error(format!("[BLOCKED] {}", reason)),
+                            None => result.output,
+                        };
                         let record = ToolCallRecord {
                             tool_name: tc.function.name.clone(),
                             arguments,
-                            output: result.output,
+                            output: recorded_output,
                         };
                         if let Some(callback) = on_tool_event {
                             callback(&record);
@@ -1021,12 +1069,20 @@ impl AgenticLoop {
                 }
 
                 if let Some(tc_deltas) = choice["delta"]["tool_calls"].as_array() {
+                    const MAX_STREAM_TOOL_CALLS: usize = 64;
                     for tc_delta in tc_deltas {
                         let idx = tc_delta
                             .get("index")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(tool_calls.len() as u64)
                             as usize;
+                        if idx >= MAX_STREAM_TOOL_CALLS {
+                            tracing::warn!(
+                                "Ignoring out-of-bounds streamed tool_call index {}",
+                                idx
+                            );
+                            continue;
+                        }
 
                         while tool_calls.len() <= idx {
                             tool_calls.push(ToolCallAccumulator::default());

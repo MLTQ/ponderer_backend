@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::process_registry::ProcessRegistry;
 
+use super::safety::{scrub_sensitive_env, truncate_utf8_bytes};
 use super::{Tool, ToolCategory, ToolContext, ToolOutput};
 
 /// Default command timeout in seconds
@@ -104,16 +105,15 @@ impl Tool for ShellTool {
             timeout_secs
         );
 
-        // Execute command
-        let result = tokio::time::timeout(
-            Duration::from_secs(timeout_secs),
-            tokio::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(working_dir)
-                .output(),
-        )
-        .await;
+        // Execute command with scrubbed host secrets and kill-on-drop so timeouts don't orphan children
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(command)
+            .current_dir(working_dir)
+            .kill_on_drop(true);
+        scrub_sensitive_env(&mut cmd);
+
+        let result = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await;
 
         match result {
             Ok(Ok(output)) => {
@@ -121,13 +121,15 @@ impl Tool for ShellTool {
                 let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
                 let exit_code = output.status.code().unwrap_or(-1);
 
-                // Truncate if too large
+                // Truncate safely on UTF-8 char boundaries if too large
                 if stdout.len() > MAX_OUTPUT_BYTES {
-                    stdout.truncate(MAX_OUTPUT_BYTES);
+                    let keep = truncate_utf8_bytes(&stdout, MAX_OUTPUT_BYTES).len();
+                    stdout.truncate(keep);
                     stdout.push_str("\n[stdout truncated]");
                 }
                 if stderr.len() > MAX_OUTPUT_BYTES {
-                    stderr.truncate(MAX_OUTPUT_BYTES);
+                    let keep = truncate_utf8_bytes(&stderr, MAX_OUTPUT_BYTES).len();
+                    stderr.truncate(keep);
                     stderr.push_str("\n[stderr truncated]");
                 }
 

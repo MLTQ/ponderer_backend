@@ -497,10 +497,21 @@ fn authorize(headers: &HeaderMap, auth: &BackendAuthConfig) -> Result<(), Status
         return Err(StatusCode::UNAUTHORIZED);
     };
     let expected = format!("Bearer {}", token);
-    if auth_value.trim() != expected {
+    if !constant_time_eq(auth_value.trim().as_bytes(), expected.as_bytes()) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn health(State(state): State<Arc<ServerState>>) -> Json<HealthResponse> {
@@ -1062,9 +1073,22 @@ async fn approve_tool(
 
 async fn ws_events_route(
     State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_events_socket(state, socket))
+) -> Result<impl IntoResponse, StatusCode> {
+    // Prevent Cross-Site WebSocket Hijacking (CSWSH) if a browser sends a non-loopback Origin.
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let allowed = reqwest::Url::parse(origin).is_ok_and(|url| {
+            matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+        });
+        if !allowed {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(ws.on_upgrade(move |socket| handle_events_socket(state, socket)))
 }
 
 async fn handle_events_socket(state: Arc<ServerState>, mut socket: WebSocket) {

@@ -10,6 +10,7 @@
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use crate::agent::AgentEvent;
 use crate::config::{
@@ -22,21 +23,31 @@ use super::{Tool, ToolCategory, ToolContext, ToolOutput};
 const DEFAULT_SEARCH_LIMIT: usize = 8;
 const MAX_SEARCH_LIMIT: usize = 50;
 
-fn open_database() -> Result<AgentDatabase> {
+fn resolve_database(shared: &Option<Arc<AgentDatabase>>) -> Result<Arc<AgentDatabase>> {
+    if let Some(db) = shared {
+        return Ok(Arc::clone(db));
+    }
     let config = AgentConfig::load();
-    AgentDatabase::new(&config.database_path).with_context(|| {
+    let db = AgentDatabase::new(&config.database_path).with_context(|| {
         format!(
             "Failed to open memory database at '{}'",
             config.database_path
         )
-    })
+    })?;
+    Ok(Arc::new(db))
 }
 
-pub struct MemorySearchTool;
+pub struct MemorySearchTool {
+    db: Option<Arc<AgentDatabase>>,
+}
 
 impl MemorySearchTool {
     pub fn new() -> Self {
-        Self
+        Self { db: None }
+    }
+
+    pub fn with_database(db: Option<Arc<AgentDatabase>>) -> Self {
+        Self { db }
     }
 }
 
@@ -85,7 +96,7 @@ impl Tool for MemorySearchTool {
             .map(|v| (v as usize).clamp(1, MAX_SEARCH_LIMIT))
             .unwrap_or(DEFAULT_SEARCH_LIMIT);
 
-        let db = match open_database() {
+        let db = match resolve_database(&self.db) {
             Ok(db) => db,
             Err(e) => return Ok(ToolOutput::Error(e.to_string())),
         };
@@ -111,11 +122,17 @@ impl Tool for MemorySearchTool {
     }
 }
 
-pub struct MemoryWriteTool;
+pub struct MemoryWriteTool {
+    db: Option<Arc<AgentDatabase>>,
+}
 
 impl MemoryWriteTool {
     pub fn new() -> Self {
-        Self
+        Self { db: None }
+    }
+
+    pub fn with_database(db: Option<Arc<AgentDatabase>>) -> Self {
+        Self { db }
     }
 }
 
@@ -179,7 +196,7 @@ impl Tool for MemoryWriteTool {
             ));
         }
 
-        let db = match open_database() {
+        let db = match resolve_database(&self.db) {
             Ok(db) => db,
             Err(e) => return Ok(ToolOutput::Error(e.to_string())),
         };
@@ -232,11 +249,17 @@ pub fn session_handoff_key(conversation_id: Option<&str>) -> String {
         .unwrap_or_else(|| SESSION_HANDOFF_KEY.to_string())
 }
 
-pub struct WriteSessionHandoffTool;
+pub struct WriteSessionHandoffTool {
+    db: Option<Arc<AgentDatabase>>,
+}
 
 impl WriteSessionHandoffTool {
     pub fn new() -> Self {
-        Self
+        Self { db: None }
+    }
+
+    pub fn with_database(db: Option<Arc<AgentDatabase>>) -> Self {
+        Self { db }
     }
 }
 
@@ -278,7 +301,7 @@ impl Tool for WriteSessionHandoffTool {
             }
         };
 
-        let db = match open_database() {
+        let db = match resolve_database(&self.db) {
             Ok(db) => db,
             Err(e) => return Ok(ToolOutput::Error(e.to_string())),
         };
@@ -303,11 +326,17 @@ impl Tool for WriteSessionHandoffTool {
     }
 }
 
-pub struct PrivateChatModeTool;
+pub struct PrivateChatModeTool {
+    db: Option<Arc<AgentDatabase>>,
+}
 
 impl PrivateChatModeTool {
     pub fn new() -> Self {
-        Self
+        Self { db: None }
+    }
+
+    pub fn with_database(db: Option<Arc<AgentDatabase>>) -> Self {
+        Self { db }
     }
 }
 
@@ -349,7 +378,7 @@ impl Tool for PrivateChatModeTool {
             .unwrap_or("get")
             .to_ascii_lowercase();
 
-        let db = match open_database() {
+        let db = match resolve_database(&self.db) {
             Ok(db) => db,
             Err(error) => return Ok(ToolOutput::Error(error.to_string())),
         };
@@ -426,6 +455,10 @@ impl Tool for PrivateChatModeTool {
         })))
     }
 
+    fn requires_approval(&self) -> bool {
+        true
+    }
+
     fn category(&self) -> ToolCategory {
         ToolCategory::Memory
     }
@@ -434,11 +467,17 @@ impl Tool for PrivateChatModeTool {
 /// The working-memory key used for the active task scratchpad.
 pub const SCRATCHPAD_KEY: &str = "scratchpad";
 
-pub struct ScratchNoteTool;
+pub struct ScratchNoteTool {
+    db: Option<Arc<AgentDatabase>>,
+}
 
 impl ScratchNoteTool {
     pub fn new() -> Self {
-        Self
+        Self { db: None }
+    }
+
+    pub fn with_database(db: Option<Arc<AgentDatabase>>) -> Self {
+        Self { db }
     }
 }
 
@@ -482,7 +521,7 @@ impl Tool for ScratchNoteTool {
             .map(str::trim)
             .unwrap_or("read");
 
-        let db = match open_database() {
+        let db = match resolve_database(&self.db) {
             Ok(db) => db,
             Err(e) => return Ok(ToolOutput::Error(e.to_string())),
         };

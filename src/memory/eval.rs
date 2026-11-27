@@ -297,10 +297,10 @@ pub fn evaluate_shadow_against_kv(
         if candidate_report.metrics.mean_check_ms <= 0.000_001 {
             1.0
         } else {
-            f64::INFINITY
+            (candidate_report.metrics.mean_check_ms / 0.000_001).min(1_000.0)
         }
     } else {
-        candidate_report.metrics.mean_check_ms / baseline.metrics.mean_check_ms
+        (candidate_report.metrics.mean_check_ms / baseline.metrics.mean_check_ms).min(1_000.0)
     };
 
     Ok(MemoryShadowComparison {
@@ -467,8 +467,7 @@ fn evaluate_query_check(
         return Ok((1.0, 1.0));
     }
 
-    let entries = backend.list_entries(conn)?;
-    let ranked = rank_entries(query, &entries, top_k.max(1));
+    let ranked = backend.search_entries(conn, query, top_k.max(1))?;
     let expected: HashSet<&str> = expected_keys.iter().map(|s| s.as_str()).collect();
 
     let top1_hit = ranked
@@ -485,6 +484,7 @@ fn evaluate_query_check(
     Ok((if top1_hit { 1.0 } else { 0.0 }, recall_k))
 }
 
+#[allow(dead_code)]
 fn rank_entries<'a>(
     query: &str,
     entries: &'a [WorkingMemoryEntry],
@@ -494,7 +494,7 @@ fn rank_entries<'a>(
 
     let mut scored: Vec<(&WorkingMemoryEntry, usize)> = entries
         .iter()
-        .map(|entry| {
+        .filter_map(|entry| {
             let mut score = 0usize;
             let key_tokens = tokenize(&entry.key);
             let content_tokens = tokenize(&entry.content);
@@ -506,14 +506,14 @@ fn rank_entries<'a>(
                     score += 1;
                 }
             }
-            (entry, score)
+            (score > 0).then_some((entry, score))
         })
         .collect();
 
     scored.sort_by(|a, b| {
         b.1.cmp(&a.1)
+            .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
             .then_with(|| a.0.key.cmp(&b.0.key))
-            .then_with(|| a.0.updated_at.cmp(&b.0.updated_at))
     });
 
     scored

@@ -110,6 +110,17 @@ impl AgentDatabase {
             );
             let est_tokens = line.split_whitespace().count();
             if token_budget + est_tokens > max_tokens {
+                if token_budget == 0 {
+                    // Never drop all journal context just because the newest entry exceeds max_tokens.
+                    let truncated: String = line
+                        .split_whitespace()
+                        .take(max_tokens)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    out.push_str(&truncated);
+                    out.push_str("...\n");
+                    token_budget = max_tokens;
+                }
                 break;
             }
             token_budget += est_tokens;
@@ -129,19 +140,52 @@ impl AgentDatabase {
             return self.get_recent_journal(limit.max(1));
         }
 
-        let like_pattern = format!("%{}%", trimmed.to_ascii_lowercase());
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let tokens: Vec<String> = trimmed
+            .split_whitespace()
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                let escaped = t
+                    .to_ascii_lowercase()
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                format!("%{escaped}%")
+            })
+            .take(8)
+            .collect();
+        if tokens.is_empty() {
+            return self.get_recent_journal(limit.max(1));
+        }
+
+        let mut where_clauses = Vec::with_capacity(tokens.len());
+        for i in 0..tokens.len() {
+            let idx = i + 1;
+            where_clauses.push(format!(
+                "(LOWER(content) LIKE ?{idx} ESCAPE '\\' OR LOWER(COALESCE(trigger, '')) LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
+        let limit_param = tokens.len() + 1;
+        let sql = format!(
             "SELECT id, timestamp, entry_type, content, trigger, user_state_at_time, time_of_day,
                     related_concerns, mood_valence, mood_arousal
              FROM journal_entries
-             WHERE LOWER(content) LIKE ?1 OR LOWER(COALESCE(trigger, '')) LIKE ?1
+             WHERE {}
              ORDER BY timestamp DESC
-             LIMIT ?2",
-        )?;
+             LIMIT ?{limit_param}",
+            where_clauses.join(" AND ")
+        );
+
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(&sql)?;
+        let limit_val = limit.max(1) as i64;
+        let mut sql_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(tokens.len() + 1);
+        for token in &tokens {
+            sql_params.push(token);
+        }
+        sql_params.push(&limit_val);
 
         let entries = stmt
-            .query_map(params![like_pattern, limit.max(1)], |row| {
+            .query_map(sql_params.as_slice(), |row| {
                 let timestamp_raw: String = row.get(1)?;
                 let related_raw: Option<String> = row.get(7)?;
                 let related_concerns = related_raw

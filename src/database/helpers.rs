@@ -3,7 +3,12 @@ use std::collections::HashSet;
 use crate::memory::archive::PromotionOutcome;
 
 pub(super) fn short_conversation_tag(conversation_id: &str) -> String {
-    truncate_for_db_digest(conversation_id.trim(), 12)
+    let trimmed = conversation_id.trim();
+    if let Some(rest) = trimmed.strip_prefix("scheduled-job-") {
+        let suffix: String = rest.chars().take(8).collect();
+        return format!("job-{suffix}");
+    }
+    truncate_for_db_digest(trimmed, 12)
 }
 
 pub(super) fn filter_activity_log_for_conversation(
@@ -143,10 +148,9 @@ pub(super) fn extract_tagged_blocks(
                     format!("{}{}", &remaining[..start_idx], &remaining[suffix_start..]),
                 )
             } else {
-                (
-                    remaining[block_start..].to_string(),
-                    remaining[..start_idx].to_string(),
-                )
+                // Treat an unclosed tag as literal text rather than silently truncating
+                // the rest of the operator/agent message to EOF.
+                break;
             };
 
         let trimmed = block_raw.trim();

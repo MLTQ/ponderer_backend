@@ -74,7 +74,8 @@ impl TelegramBotManager {
     }
     pub async fn reconfigure(&self, state: Arc<ServerState>, token: String, owner: Option<i64>) {
         let token = token.trim().to_owned();
-        let owner = owner.filter(|id| *id > 0).filter(|_| !token.is_empty());
+        let valid_token = is_valid_telegram_token(&token);
+        let owner = owner.filter(|id| *id > 0).filter(|_| valid_token);
         let mut guard = self.task.lock().await;
         if guard
             .as_ref()
@@ -91,34 +92,44 @@ impl TelegramBotManager {
             return;
         }
         let Some(owner) = owner else {
-            tracing::info!(
-                "Telegram disabled: a token and positive private owner chat ID are required"
-            );
+            if !token.is_empty() && !valid_token {
+                tracing::warn!("Telegram disabled: bot token format is invalid");
+            } else {
+                tracing::info!(
+                    "Telegram disabled: a token and positive private owner chat ID are required"
+                );
+            }
             return;
         };
-        let client = match reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(45))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                tracing::error!("Telegram HTTP client initialization failed");
-                return;
-            }
-        };
+        let client =
+            crate::http_client::build_http_client_with_timeout(Some(Duration::from_secs(45)));
         let base = format!("https://api.telegram.org/bot{token}");
         // The public bot ID namespaces durable cursors; never persist the secret token.
         let source = format!("telegram:{}", token.split(':').next().unwrap_or("unknown"));
+        // Hold a Weak<ServerState> so the background Telegram task does not create an
+        // Arc<ServerState> reference cycle that prevents clean drop/shutdown.
+        let weak_state = Arc::downgrade(&state);
         let join = tokio::spawn(async move {
             // No detached children: aborting this task cancels receive AND send.
             tokio::join!(
-                receive_loop(&state, &client, &base, &source, owner),
-                delivery_loop(&state, &client, &base, owner)
+                receive_loop(weak_state.clone(), &client, &base, &source, owner),
+                delivery_loop(weak_state, &client, &base, owner)
             );
         });
         *guard = Some(TelegramBotTask { token, owner, join });
     }
+}
+
+fn is_valid_telegram_token(token: &str) -> bool {
+    let Some((bot_id, secret)) = token.split_once(':') else {
+        return false;
+    };
+    !bot_id.is_empty()
+        && bot_id.bytes().all(|b| b.is_ascii_digit())
+        && !secret.is_empty()
+        && secret
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn authorized(message: &TelegramMessage, owner: i64) -> bool {
@@ -131,13 +142,16 @@ fn authorized(message: &TelegramMessage, owner: i64) -> bool {
 }
 
 async fn receive_loop(
-    state: &ServerState,
+    weak_state: std::sync::Weak<ServerState>,
     client: &reqwest::Client,
     base: &str,
     source: &str,
     owner: i64,
 ) {
     loop {
+        let Some(state) = weak_state.upgrade() else {
+            break;
+        };
         let offset = match state.db.telegram_offset(source) {
             Ok(n) => n,
             Err(_) => {
@@ -215,8 +229,16 @@ async fn receive_loop(
     }
 }
 
-async fn delivery_loop(state: &ServerState, client: &reqwest::Client, base: &str, owner: i64) {
+async fn delivery_loop(
+    weak_state: std::sync::Weak<ServerState>,
+    client: &reqwest::Client,
+    base: &str,
+    owner: i64,
+) {
     loop {
+        let Some(state) = weak_state.upgrade() else {
+            break;
+        };
         let mut config = state.config.read().await.clone();
         config.outreach.enabled &= config.enable_ambient_loop;
         let paused = state.agent.runtime_status().await.paused;

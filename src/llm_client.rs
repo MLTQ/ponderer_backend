@@ -88,7 +88,7 @@ impl LlmClient {
             model: model.to_string(),
             messages,
             temperature: Some(0.7),
-            max_tokens: Some(2000),
+            max_tokens: Some(4096),
             stream: session.is_some(),
         };
 
@@ -100,11 +100,21 @@ impl LlmClient {
         }
 
         let mut response = req.send().await.context("Failed to send LLM request")?;
-        if request.stream && response.status() == reqwest::StatusCode::BAD_REQUEST {
+        if request.stream
+            && matches!(
+                response.status(),
+                reqwest::StatusCode::BAD_REQUEST
+                    | reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                    | reqwest::StatusCode::NOT_IMPLEMENTED
+            )
+        {
+            let status = response.status();
             let body = response.text().await.unwrap_or_default();
             let lower = body.to_lowercase();
             if lower.contains("stream")
-                && (lower.contains("not supported") || lower.contains("unsupported"))
+                && (lower.contains("not supported")
+                    || lower.contains("unsupported")
+                    || lower.contains("disabled"))
             {
                 request.stream = false;
                 let mut fallback = self.client.post(&url).json(&request);
@@ -116,7 +126,7 @@ impl LlmClient {
                     .await
                     .context("Failed to send non-streaming LLM fallback")?;
             } else {
-                anyhow::bail!("LLM API returned error 400: {body}");
+                anyhow::bail!("LLM API returned error {}: {body}", status);
             }
         }
 
@@ -134,7 +144,12 @@ impl LlmClient {
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.starts_with("text/event-stream"))
+            .is_some_and(|value| {
+                value
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+            })
         {
             return Self::read_text_stream(response, session.as_mut()).await;
         }
@@ -146,9 +161,7 @@ impl LlmClient {
         if let Some(observer) = session.as_ref() {
             observer.emit_assistant_output(message);
         }
-        let content = message["content"]
-            .as_str()
-            .map(str::to_owned)
+        let content = extract_text_content(&message["content"])
             .ok_or_else(|| anyhow::anyhow!("No response from LLM"))?;
         if let Some(observer) = session.as_mut() {
             let mut tracker = TokenNoveltyTracker::default();
@@ -169,6 +182,44 @@ impl LlmClient {
         let mut tracker = TokenNoveltyTracker::default();
         let mut done = false;
         let mut finished = false;
+
+        let process_line = |line: &str,
+                            content: &mut String,
+                            tracker: &mut TokenNoveltyTracker,
+                            session: &mut Option<&mut GenerationSession>,
+                            done: &mut bool,
+                            finished: &mut bool|
+         -> Result<()> {
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                return Ok(());
+            };
+            if data.is_empty() {
+                return Ok(());
+            }
+            if data == "[DONE]" {
+                *done = true;
+                return Ok(());
+            }
+            let value: Value = serde_json::from_str(data).context("Invalid LLM SSE JSON")?;
+            if let Some(reason) = value["choices"][0]["finish_reason"].as_str() {
+                *finished = true;
+                if reason == "length" {
+                    tracing::warn!("LLM streaming response was truncated due to max_tokens limit");
+                }
+            }
+            let delta = &value["choices"][0]["delta"];
+            if let Some(observer) = session.as_ref() {
+                observer.emit_assistant_output(delta);
+            }
+            if let Some(text) = extract_text_content(&delta["content"]) {
+                content.push_str(&text);
+                if let Some(observer) = session.as_ref() {
+                    observer.emit_samples(tracker.ingest_text_fragment(&text));
+                }
+            }
+            Ok(())
+        };
+
         while let Some(chunk) = response
             .chunk()
             .await
@@ -181,28 +232,37 @@ impl LlmClient {
                     .trim()
                     .to_string();
                 pending.drain(..=end);
-                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                    continue;
-                };
-                if data == "[DONE]" {
-                    done = true;
+                process_line(
+                    &line,
+                    &mut content,
+                    &mut tracker,
+                    &mut session,
+                    &mut done,
+                    &mut finished,
+                )?;
+                if done {
                     break;
-                }
-                let value: Value = serde_json::from_str(data).context("Invalid LLM SSE JSON")?;
-                finished |= value["choices"][0]["finish_reason"].is_string();
-                let delta = &value["choices"][0]["delta"];
-                if let Some(observer) = session.as_ref() {
-                    observer.emit_assistant_output(delta);
-                }
-                if let Some(text) = delta["content"].as_str() {
-                    content.push_str(text);
-                    if let Some(observer) = session.as_ref() {
-                        observer.emit_samples(tracker.ingest_text_fragment(text));
-                    }
                 }
             }
             if done {
                 break;
+            }
+        }
+        // Flush any trailing SSE line without a final newline.
+        if !done && !pending.is_empty() {
+            let line = std::str::from_utf8(&pending)
+                .context("Invalid UTF-8 in trailing LLM SSE line")?
+                .trim()
+                .to_string();
+            if !line.is_empty() {
+                process_line(
+                    &line,
+                    &mut content,
+                    &mut tracker,
+                    &mut session,
+                    &mut done,
+                    &mut finished,
+                )?;
             }
         }
         if !done && !finished {
@@ -277,28 +337,34 @@ impl LlmClient {
                 .context("Failed to preprocess image for vision request")?;
         let image_base64 = base64::engine::general_purpose::STANDARD.encode(&processed_bytes);
 
-        let response = self
+        let response = match self
             .generate_vision_with_image(messages.clone(), &image_base64, mime_type)
-            .await?;
-        match self.parse_json::<ImageEvaluation>(&response) {
-            Ok(parsed) => Ok(parsed),
+            .await
+        {
+            Ok(resp) => resp,
             Err(primary_error) => {
-                // Fallback for providers that don't support multimodal message content arrays.
-                let fallback_response = self
-                    .generate_vision_with_image_legacy_inline(
-                        messages,
-                        image_bytes,
-                        VISION_MAX_BYTES_INLINE_FALLBACK,
-                    )
-                    .await
-                    .context("Legacy inline vision fallback failed")?;
-                self.parse_json::<ImageEvaluation>(&fallback_response)
-                    .context(format!(
-                        "Failed to parse vision JSON response (multimodal parse error: {})",
+                // Fallback ONLY when the provider rejects the multimodal request itself,
+                // never blasting 64 KB of raw base64 into the prompt on a JSON parse error.
+                tracing::warn!(
+                    "Multimodal vision request failed ({}); attempting legacy inline fallback",
+                    primary_error
+                );
+                self.generate_vision_with_image_legacy_inline(
+                    messages,
+                    image_bytes,
+                    VISION_MAX_BYTES_INLINE_FALLBACK,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "Legacy inline vision fallback failed after multimodal error: {}",
                         primary_error
-                    ))
+                    )
+                })?
             }
-        }
+        };
+        self.parse_json::<ImageEvaluation>(&response)
+            .context("Failed to parse vision JSON response")
     }
 
     async fn generate_vision_with_image(
@@ -520,11 +586,35 @@ fn json_parse_candidates(response: &str) -> Vec<&str> {
     candidates
 }
 
+fn extract_text_content(value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(parts) = value.as_array() {
+        let mut combined = String::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                combined.push_str(text);
+            }
+        }
+        if !combined.is_empty() {
+            return Some(combined);
+        }
+    }
+    None
+}
+
 fn strip_reasoning_wrappers(text: &str) -> &str {
     let mut cleaned = text.trim();
-    for close_tag in ["</thinking>", "</think>"] {
-        if let Some(idx) = cleaned.rfind(close_tag) {
-            cleaned = cleaned[idx + close_tag.len()..].trim();
+    for (open_tag, close_tag) in [("<thinking>", "</thinking>"), ("<think>", "</think>")] {
+        let lower = cleaned.to_ascii_lowercase();
+        if lower.starts_with(open_tag) || !lower.starts_with('{') && !lower.starts_with('[') {
+            if let Some(idx) = lower.rfind(close_tag) {
+                let tail = cleaned[idx + close_tag.len()..].trim();
+                if !tail.is_empty() {
+                    cleaned = tail;
+                }
+            }
         }
     }
     cleaned
@@ -539,77 +629,97 @@ fn extract_first_code_fence_body(text: &str) -> Option<&str> {
         return None;
     }
 
-    let first = inner.lines().next().unwrap_or_default().trim();
-    let first_lower = first.to_ascii_lowercase();
-    if first_lower == "json" || first_lower == "jsonc" {
-        let newline_idx = inner.find('\n')?;
-        let trimmed = inner[newline_idx + 1..].trim();
-        (!trimmed.is_empty()).then_some(trimmed)
-    } else {
-        Some(inner)
+    let lower = inner.to_ascii_lowercase();
+    for prefix in ["jsonc", "json"] {
+        if lower.starts_with(prefix) {
+            let rest = inner[prefix.len()..].trim_start();
+            if !rest.is_empty() && (rest.starts_with('{') || rest.starts_with('[')) {
+                return Some(rest);
+            }
+        }
     }
+    Some(inner)
 }
 
 fn extract_balanced_json_value(text: &str) -> Option<&str> {
-    let mut start_idx = None;
-    for (idx, ch) in text.char_indices() {
-        if ch == '{' || ch == '[' {
-            start_idx = Some(idx);
-            break;
-        }
-    }
-    let start = start_idx?;
-    let slice = &text[start..];
-
-    let mut stack: Vec<char> = Vec::new();
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for (rel_idx, ch) in slice.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-                continue;
-            }
-            if ch == '"' {
-                in_string = false;
-            }
+    // Scan candidate `{` / `[` openings in order so prose like `[Note] {"ok": true}`
+    // skips the non-JSON `[Note]` bracket and extracts the real JSON object.
+    let mut first_balanced: Option<&str> = None;
+    for (start, open_ch) in text.char_indices() {
+        if open_ch != '{' && open_ch != '[' {
             continue;
         }
+        let slice = &text[start..];
+        let mut stack: Vec<char> = Vec::new();
+        let mut in_string = false;
+        let mut escaped = false;
 
-        match ch {
-            '"' => in_string = true,
-            '{' => stack.push('}'),
-            '[' => stack.push(']'),
-            '}' | ']' => {
-                let expected = stack.pop()?;
-                if ch != expected {
-                    return None;
+        for (rel_idx, ch) in slice.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                    continue;
                 }
-                if stack.is_empty() {
-                    let end = start + rel_idx + ch.len_utf8();
-                    return Some(&text[start..end]);
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
                 }
+                if ch == '"' {
+                    in_string = false;
+                }
+                continue;
             }
-            _ => {}
+
+            match ch {
+                '"' => in_string = true,
+                '{' => stack.push('}'),
+                '[' => stack.push(']'),
+                '}' | ']' => {
+                    let Some(expected) = stack.pop() else {
+                        break;
+                    };
+                    if ch != expected {
+                        break;
+                    }
+                    if stack.is_empty() {
+                        let end = start + rel_idx + ch.len_utf8();
+                        let candidate = &text[start..end];
+                        if serde_json::from_str::<Value>(candidate).is_ok() {
+                            return Some(candidate);
+                        }
+                        if first_balanced.is_none() {
+                            first_balanced = Some(candidate);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
-    None
+    first_balanced
 }
 
 fn chat_completions_url(base_url: &str) -> String {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    if trimmed.ends_with("/chat/completions") {
-        trimmed.to_string()
-    } else if trimmed.ends_with("/v1") {
-        format!("{}/chat/completions", trimmed)
+    let trimmed = base_url.trim();
+    let (base_part, query_part) = match trimmed.split_once('?') {
+        Some((b, q)) => (b.trim_end_matches('/'), Some(q)),
+        None => (trimmed.trim_end_matches('/'), None),
+    };
+    let path_url = if base_part.ends_with("/chat/completions") {
+        base_part.to_string()
+    } else if base_part.ends_with("/v1")
+        || base_part.ends_with("/openai")
+        || base_part.contains("/v1beta/")
+    {
+        format!("{}/chat/completions", base_part)
     } else {
-        format!("{}/v1/chat/completions", trimmed)
+        format!("{}/v1/chat/completions", base_part)
+    };
+    match query_part {
+        Some(q) if !q.is_empty() => format!("{path_url}?{q}"),
+        _ => path_url,
     }
 }
 

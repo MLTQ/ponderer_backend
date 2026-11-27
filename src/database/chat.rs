@@ -168,8 +168,8 @@ pub(super) fn insert_chat_message(
     )?;
     conn.execute(
         "UPDATE chat_conversations SET updated_at=?2,
-        runtime_state=CASE WHEN ?3 THEN 'idle' ELSE runtime_state END,
-        active_turn_id=CASE WHEN ?3 THEN NULL ELSE active_turn_id END WHERE id=?1",
+        runtime_state=CASE WHEN ?3 AND runtime_state NOT IN ('processing', 'awaiting_approval') THEN 'idle' ELSE runtime_state END,
+        active_turn_id=CASE WHEN ?3 AND runtime_state NOT IN ('processing', 'awaiting_approval') THEN NULL ELSE active_turn_id END WHERE id=?1",
         params![
             conversation,
             timestamp,

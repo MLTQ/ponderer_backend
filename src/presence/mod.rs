@@ -159,12 +159,14 @@ impl PresenceMonitor {
         };
 
         let mut processes = Vec::new();
+        let mut seen_pids = std::collections::HashSet::new();
         for line in text.lines() {
             let mut parts = line.trim().split_whitespace();
             let pid = match parts.next().and_then(|v| v.parse::<u32>().ok()) {
                 Some(v) => v,
                 None => continue,
             };
+            seen_pids.insert(pid);
             let cpu = match parts.next().and_then(|v| v.parse::<f32>().ok()) {
                 Some(v) => v,
                 None => continue,
@@ -191,6 +193,7 @@ impl PresenceMonitor {
                 cpu_percent: cpu,
             });
         }
+        self.process_cache.retain(|pid, _| seen_pids.contains(pid));
 
         processes.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
         processes.truncate(8);
@@ -405,14 +408,23 @@ pub enum ProcessCategory {
 
 fn categorize_process(descriptor: &str) -> ProcessCategory {
     let value = descriptor.to_ascii_lowercase();
+    let comm = value
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
 
-    if contains_any(
-        &value,
-        &[
-            "code", "cursor", "zed", "xcode", "cargo", "rustc", "clang", "gcc", "node", "npm",
-            "python", "docker", "git", "cmake",
-        ],
-    ) {
+    if matches!(comm, "code" | "code-insiders" | "cursor" | "zed" | "nvim" | "vim")
+        || contains_any(
+            &value,
+            &[
+                "vscode", "visual studio code", "cursor", "zed-editor", "xcode", "cargo", "rustc",
+                "clang", "gcc", "node", "npm", "python", "docker", "git", "cmake",
+            ],
+        )
+    {
         return ProcessCategory::Development;
     }
 
@@ -433,19 +445,21 @@ fn categorize_process(descriptor: &str) -> ProcessCategory {
         return ProcessCategory::Creative;
     }
 
-    if contains_any(
-        &value,
-        &[
-            "chrome",
-            "firefox",
-            "safari",
-            "brave",
-            "arc",
-            "wikipedia",
-            "obsidian",
-            "pdf",
-        ],
-    ) {
+    if comm == "arc"
+        || contains_any(
+            &value,
+            &[
+                "chrome",
+                "firefox",
+                "safari",
+                "brave",
+                "arc.app",
+                "wikipedia",
+                "obsidian",
+                "pdf",
+            ],
+        )
+    {
         return ProcessCategory::Research;
     }
 

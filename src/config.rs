@@ -1,12 +1,10 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::SystemTime;
 
 /// Operator-owned bounds for spontaneous contact. Timers permit reconsideration;
 /// they never instruct the model to send a message.
@@ -150,10 +148,20 @@ pub struct AgentConfig {
     pub max_background_subtask_turns: u32,
     #[serde(default = "default_private_chat_mode")]
     pub private_chat_mode: String,
-    #[serde(default)]
+    #[serde(default = "default_enabled")]
     pub disable_chat_turn_limit: bool,
-    #[serde(default)]
+    #[serde(default = "default_enabled")]
     pub disable_background_subtask_turn_limit: bool,
+    #[serde(default = "default_chat_max_tokens")]
+    pub chat_max_tokens: u32,
+    #[serde(default = "default_chat_temperature")]
+    pub chat_temperature: f32,
+    #[serde(default = "default_orientation_timeout_secs")]
+    pub orientation_timeout_secs: u64,
+    #[serde(default = "default_vision_timeout_secs")]
+    pub vision_timeout_secs: u64,
+    #[serde(default = "default_llm_request_timeout_secs")]
+    pub llm_request_timeout_secs: u64,
     #[serde(default = "default_loop_heat_threshold")]
     pub loop_heat_threshold: u32,
     #[serde(default = "default_loop_similarity_threshold")]
@@ -213,7 +221,7 @@ pub struct AgentConfig {
     pub reflection_model: Option<String>,
 
     // Guiding principles
-    #[serde(default)]
+    #[serde(default = "default_guiding_principles")]
     pub guiding_principles: Vec<String>,
 
     // Memory and database
@@ -264,8 +272,40 @@ pub struct AgentConfig {
     pub telegram_chat_id: Option<i64>,
 
     // Legacy fields for backward compatibility
-    #[serde(default)]
+    #[serde(default = "default_max_posts_per_hour")]
     pub max_posts_per_hour: u32,
+}
+
+fn default_chat_max_tokens() -> u32 {
+    4096
+}
+
+fn default_chat_temperature() -> f32 {
+    0.7
+}
+
+fn default_orientation_timeout_secs() -> u64 {
+    45
+}
+
+fn default_vision_timeout_secs() -> u64 {
+    30
+}
+
+fn default_llm_request_timeout_secs() -> u64 {
+    300
+}
+
+fn default_guiding_principles() -> Vec<String> {
+    vec![
+        "helpful".to_string(),
+        "curious".to_string(),
+        "thoughtful".to_string(),
+    ]
+}
+
+fn default_max_posts_per_hour() -> u32 {
+    10
 }
 
 fn default_llm_url() -> String {
@@ -410,6 +450,11 @@ impl Default for AgentConfig {
             private_chat_mode: default_private_chat_mode(),
             disable_chat_turn_limit: true,
             disable_background_subtask_turn_limit: true,
+            chat_max_tokens: default_chat_max_tokens(),
+            chat_temperature: default_chat_temperature(),
+            orientation_timeout_secs: default_orientation_timeout_secs(),
+            vision_timeout_secs: default_vision_timeout_secs(),
+            llm_request_timeout_secs: default_llm_request_timeout_secs(),
             loop_heat_threshold: default_loop_heat_threshold(),
             loop_similarity_threshold: default_loop_similarity_threshold(),
             loop_signature_window: default_loop_signature_window(),
@@ -572,12 +617,18 @@ impl AgentConfig {
         std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 
-    /// Get the path to the primary config file (relative to executable directory).
+    /// Get the path to the primary config file (PONDERER_CONFIG_PATH or executable directory).
     pub fn config_path() -> PathBuf {
+        if let Ok(explicit) = env::var("PONDERER_CONFIG_PATH") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         Self::get_base_dir().join("ponderer_config.toml")
     }
 
-    /// Load config from known config locations.
+    /// Load config from explicit path or canonical locations in deterministic precedence order.
     pub fn load() -> Self {
         for path in Self::candidate_config_paths() {
             if let Ok(contents) = fs::read_to_string(&path) {
@@ -603,15 +654,54 @@ impl AgentConfig {
         config
     }
 
-    /// Save config to file (in executable directory)
+    /// Save config atomically with private file permissions (0o600 on Unix).
     pub fn save(&self) -> Result<()> {
         let path = Self::config_path();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create config directory {:?}", parent)
+                })?;
+            }
+        }
         let persisted = self.portable_persisted_copy();
         let toml_string =
             toml::to_string_pretty(&persisted).context("Failed to serialize config")?;
 
-        fs::write(&path, toml_string)
-            .with_context(|| format!("Failed to write config to {:?}", path))?;
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ponderer_config.toml"),
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .with_context(|| format!("Failed to create temp config {:?}", tmp_path))?;
+            file.write_all(toml_string.as_bytes())
+                .with_context(|| format!("Failed to write temp config {:?}", tmp_path))?;
+            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        {
+            fs::write(&tmp_path, &toml_string)
+                .with_context(|| format!("Failed to write temp config {:?}", tmp_path))?;
+        }
+
+        fs::rename(&tmp_path, &path).with_context(|| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("Failed to atomically persist config to {:?}", path)
+        })?;
 
         tracing::info!("Saved config to {:?}", path);
         Ok(())
@@ -856,35 +946,22 @@ impl AgentConfig {
     }
 
     fn candidate_config_paths() -> Vec<PathBuf> {
+        if let Ok(explicit) = env::var("PONDERER_CONFIG_PATH") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return vec![PathBuf::from(trimmed)];
+            }
+        }
+
+        // Deterministic precedence: executable directory first, then parent, then CWD.
+        // Never allow an untrusted CWD config with a newer mtime to hijack the executable's config.
         let roots = Self::config_search_roots();
         let mut declared: Vec<PathBuf> = Vec::new();
         for root in roots {
             declared.push(root.join("ponderer_config.toml"));
             declared.push(root.join("agent_config.toml"));
         }
-
-        let mut existing: Vec<(PathBuf, Option<SystemTime>, usize)> = declared
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, path)| {
-                fs::metadata(path)
-                    .ok()
-                    .map(|meta| (path.clone(), meta.modified().ok(), idx))
-            })
-            .collect();
-
-        if existing.is_empty() {
-            return declared;
-        }
-
-        existing.sort_by(|a, b| match (a.1, b.1) {
-            (Some(a_time), Some(b_time)) => b_time.cmp(&a_time).then_with(|| a.2.cmp(&b.2)),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => a.2.cmp(&b.2),
-        });
-
-        existing.into_iter().map(|(path, _, _)| path).collect()
+        declared
     }
 
     fn config_search_roots() -> Vec<PathBuf> {
@@ -1018,11 +1095,21 @@ mod tests {
     #[test]
     fn missing_living_loop_fields_deserialize_to_alive_defaults() {
         let config: AgentConfig = toml::from_str("").expect("empty config uses serde defaults");
+        let defaults = AgentConfig::default();
         assert!(config.enable_ambient_loop);
         assert!(config.enable_journal);
         assert!(config.enable_concerns);
         assert!(config.enable_dream_cycle);
         assert!(!config.loose_mode);
+        assert_eq!(config.disable_chat_turn_limit, defaults.disable_chat_turn_limit);
+        assert_eq!(
+            config.disable_background_subtask_turn_limit,
+            defaults.disable_background_subtask_turn_limit
+        );
+        assert_eq!(config.guiding_principles, defaults.guiding_principles);
+        assert_eq!(config.max_posts_per_hour, defaults.max_posts_per_hour);
+        assert_eq!(config.chat_max_tokens, defaults.chat_max_tokens);
+        assert_eq!(config.orientation_timeout_secs, defaults.orientation_timeout_secs);
     }
 
     #[test]

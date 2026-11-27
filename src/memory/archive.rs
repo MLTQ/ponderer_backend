@@ -150,10 +150,10 @@ pub fn evaluate_promotion_policy(
         if candidate.metrics.mean_check_ms <= 0.000_001 {
             1.0
         } else {
-            f64::INFINITY
+            (candidate.metrics.mean_check_ms / 0.000_001).min(1_000.0)
         }
     } else {
-        candidate.metrics.mean_check_ms / baseline.metrics.mean_check_ms
+        (candidate.metrics.mean_check_ms / baseline.metrics.mean_check_ms).min(1_000.0)
     };
 
     let snapshot = PromotionMetricsSnapshot {

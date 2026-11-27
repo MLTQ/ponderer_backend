@@ -186,22 +186,20 @@ pub fn journal_skip_reason(
         return Some(JournalSkipReason::DispositionNotJournal);
     }
 
-    if previous_disposition == Some(Disposition::Journal) {
-        return Some(JournalSkipReason::SameDisposition);
+    if let Some(last_written) = last_written_at {
+        let elapsed_secs = (now - last_written).num_seconds().max(0) as u64;
+        if elapsed_secs < min_interval_secs {
+            return Some(if previous_disposition == Some(Disposition::Journal) {
+                JournalSkipReason::SameDisposition
+            } else {
+                JournalSkipReason::MinInterval {
+                    remaining_secs: min_interval_secs.saturating_sub(elapsed_secs),
+                }
+            });
+        }
     }
 
-    let Some(last_written) = last_written_at else {
-        return None;
-    };
-
-    let elapsed_secs = (now - last_written).num_seconds().max(0) as u64;
-    if elapsed_secs >= min_interval_secs {
-        return None;
-    }
-
-    Some(JournalSkipReason::MinInterval {
-        remaining_secs: min_interval_secs.saturating_sub(elapsed_secs),
-    })
+    None
 }
 
 fn parse_journal_entry(
@@ -278,7 +276,8 @@ fn disposition_tag(disposition: Disposition) -> &'static str {
 }
 
 fn time_of_day_label(ts: DateTime<Utc>) -> String {
-    let hour = ts.hour();
+    let hour = std::panic::catch_unwind(|| ts.with_timezone(&chrono::Local).hour())
+        .unwrap_or_else(|_| ts.hour());
     let label = if hour < 5 {
         "deep_night"
     } else if hour < 11 {
@@ -450,16 +449,29 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_skips_same_disposition() {
+    fn rate_limit_skips_same_disposition_within_interval_and_allows_after() {
         let now = Utc::now();
+        let recent = now - ChronoDuration::seconds(60);
         let reason = journal_skip_reason(
             now,
-            None,
+            Some(recent),
             Disposition::Journal,
             Some(Disposition::Journal),
             DEFAULT_JOURNAL_MIN_INTERVAL_SECS,
         );
         assert_eq!(reason, Some(JournalSkipReason::SameDisposition));
+
+        let elapsed = now - ChronoDuration::seconds(DEFAULT_JOURNAL_MIN_INTERVAL_SECS as i64 + 10);
+        assert_eq!(
+            journal_skip_reason(
+                now,
+                Some(elapsed),
+                Disposition::Journal,
+                Some(Disposition::Journal),
+                DEFAULT_JOURNAL_MIN_INTERVAL_SECS,
+            ),
+            None
+        );
     }
 
     #[test]

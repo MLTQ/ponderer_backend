@@ -65,6 +65,9 @@ impl Tool for ReadFileTool {
         };
 
         let path = resolve_path(path_str, &ctx.working_directory);
+        if let Some(blocked_reason) = sensitive_read_block_reason(&path) {
+            return Ok(ToolOutput::Error(blocked_reason));
+        }
 
         // Check file exists and size
         let metadata = match tokio::fs::metadata(&path).await {
@@ -84,12 +87,71 @@ impl Tool for ReadFileTool {
             )));
         }
 
+        // Apply offset/limit
+        let offset = params["offset"].as_u64().unwrap_or(1).max(1) as usize;
+        let limit = params["limit"].as_u64().map(|l| l as usize);
+
         if metadata.len() > MAX_READ_BYTES {
-            return Ok(ToolOutput::Error(format!(
-                "File too large ({} bytes, max {}). Use offset/limit to read portions.",
-                metadata.len(),
-                MAX_READ_BYTES
-            )));
+            // Stream requested line window instead of rejecting large files when offset/limit are given.
+            let Some(max_lines) = limit.filter(|&l| l > 0) else {
+                return Ok(ToolOutput::Error(format!(
+                    "File too large ({} bytes, max {}). Provide 'limit' (and optional 'offset') to read a portion.",
+                    metadata.len(),
+                    MAX_READ_BYTES
+                )));
+            };
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let file = match tokio::fs::File::open(&path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return Ok(ToolOutput::Error(format!(
+                        "Cannot open '{}': {}",
+                        path_str, e
+                    )))
+                }
+            };
+            let mut reader = BufReader::new(file);
+            let mut line_buf = String::new();
+            let mut line_no: usize = 0;
+            let mut bytes_collected: usize = 0;
+            let mut selected = Vec::new();
+            let start_line = offset;
+            let end_line = start_line.saturating_add(max_lines).saturating_sub(1);
+            loop {
+                line_buf.clear();
+                match reader.read_line(&mut line_buf).await {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        line_no += 1;
+                        if line_no < start_line {
+                            continue;
+                        }
+                        if line_no > end_line {
+                            break;
+                        }
+                        let trimmed = line_buf.trim_end_matches(&['\r', '\n'][..]);
+                        bytes_collected = bytes_collected.saturating_add(trimmed.len());
+                        if bytes_collected > MAX_READ_BYTES as usize {
+                            break;
+                        }
+                        selected.push(format!("{:>4} | {}", line_no, trimmed));
+                    }
+                    Err(_) => {
+                        return Ok(ToolOutput::Text(format!(
+                            "[Binary file: {} bytes]",
+                            metadata.len()
+                        )));
+                    }
+                }
+            }
+            let mut result = selected.join("\n");
+            result.push_str(&format!(
+                "\n\n[Streamed lines {}-{} from large file ({} bytes)]",
+                start_line,
+                start_line.saturating_add(selected.len()).saturating_sub(1),
+                metadata.len()
+            ));
+            return Ok(ToolOutput::Text(result));
         }
 
         let content = match tokio::fs::read_to_string(&path).await {
@@ -103,14 +165,10 @@ impl Tool for ReadFileTool {
             }
         };
 
-        // Apply offset/limit
-        let offset = params["offset"].as_u64().unwrap_or(1).max(1) as usize;
-        let limit = params["limit"].as_u64().map(|l| l as usize);
-
         let lines: Vec<&str> = content.lines().collect();
         let start = (offset - 1).min(lines.len());
         let end = match limit {
-            Some(l) => (start + l).min(lines.len()),
+            Some(l) => start.saturating_add(l).min(lines.len()),
             None => lines.len(),
         };
 
@@ -440,6 +498,33 @@ impl Tool for PatchFileTool {
 /// directory — the LLM sometimes produces these when it means a bare relative path,
 /// and `/` is read-only on macOS. Paths with at least one subdirectory component
 /// (e.g. `/Users/max/file.md`) are kept as-is.
+fn sensitive_read_block_reason(resolved_path: &str) -> Option<String> {
+    let canonical = std::fs::canonicalize(resolved_path)
+        .unwrap_or_else(|_| std::path::PathBuf::from(resolved_path));
+    let normalized = canonical.to_string_lossy().replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let file_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if (lower.starts_with("/proc/") && lower.ends_with("/environ"))
+        || file_name == "ponderer_config.toml"
+        || file_name == "agent_config.toml"
+        || file_name == "ponderer_backend.json"
+        || lower.contains("/.ssh/id_")
+        || lower.ends_with("/.aws/credentials")
+        || lower.ends_with("/.netrc")
+    {
+        return Some(format!(
+            "Blocked read of sensitive host/credential file '{}'",
+            resolved_path
+        ));
+    }
+    None
+}
+
 fn resolve_path(path: &str, working_dir: &str) -> String {
     let p = std::path::Path::new(path);
     if p.is_absolute() {

@@ -81,7 +81,15 @@ impl Tool for EvaluateLocalImageTool {
             .filter(|m| !m.is_empty())
             .map(str::to_string);
 
-        let abs_path = canonicalize_or_original(path);
+        let resolved_input = if Path::new(path).is_absolute() {
+            path.to_string()
+        } else {
+            Path::new(&ctx.working_directory)
+                .join(path)
+                .to_string_lossy()
+                .to_string()
+        };
+        let abs_path = canonicalize_or_original(&resolved_input);
         if !is_supported_image_path(&abs_path) {
             return Ok(ToolOutput::Error(format!(
                 "Unsupported image type for '{}'",
@@ -477,6 +485,13 @@ pub async fn capture_screen_to_path(output_path: &Path) -> Result<()> {
     }
 
     if cfg!(target_os = "windows") {
+        // Escape ASCII single quote and PowerShell Unicode single-quote variants.
+        let safe_path = path_str
+            .replace('\'', "''")
+            .replace('\u{2018}', "''")
+            .replace('\u{2019}', "''")
+            .replace('\u{201A}', "''")
+            .replace('\u{201B}', "''");
         let ps_script = format!(
             "Add-Type -AssemblyName System.Windows.Forms; \
              Add-Type -AssemblyName System.Drawing; \
@@ -486,7 +501,7 @@ pub async fn capture_screen_to_path(output_path: &Path) -> Result<()> {
              $g.CopyFromScreen($bounds.Location,[System.Drawing.Point]::Empty,$bounds.Size); \
              $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); \
              $g.Dispose(); $bmp.Dispose();",
-            path_str.replace('\'', "''")
+            safe_path
         );
         run_capture_command("powershell", &["-NoProfile", "-Command", &ps_script]).await?;
         return Ok(());

@@ -31,20 +31,32 @@ impl MemoryBackend for FtsMemoryBackendV2 {
     fn set_entry(&self, conn: &Connection, key: &str, content: &str) -> Result<()> {
         ensure_fts_tables(conn)?;
         let now = Utc::now().to_rfc3339();
-
-        conn.execute(
-            "INSERT OR REPLACE INTO working_memory_fts_docs (key, content, updated_at)
-             VALUES (?1, ?2, ?3)",
-            params![key, content, now],
-        )?;
-
-        // Keep the FTS index in sync for future search-oriented retrieval.
-        conn.execute("DELETE FROM working_memory_fts_index WHERE key = ?1", [key])?;
-        conn.execute(
-            "INSERT INTO working_memory_fts_index (key, content) VALUES (?1, ?2)",
-            params![key, content],
-        )?;
-        Ok(())
+        conn.execute_batch("SAVEPOINT fts_set_entry;")?;
+        let res = (|| -> Result<()> {
+            conn.execute(
+                "INSERT OR REPLACE INTO working_memory_fts_docs (key, content, updated_at)
+                 VALUES (?1, ?2, ?3)",
+                params![key, content, now],
+            )?;
+            conn.execute("DELETE FROM working_memory_fts_index WHERE key = ?1", [key])?;
+            conn.execute(
+                "INSERT INTO working_memory_fts_index (key, content) VALUES (?1, ?2)",
+                params![key, content],
+            )?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT fts_set_entry;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT fts_set_entry; RELEASE SAVEPOINT fts_set_entry;",
+                );
+                Err(err)
+            }
+        }
     }
 
     fn get_entry(&self, conn: &Connection, key: &str) -> Result<Option<WorkingMemoryEntry>> {
@@ -93,9 +105,87 @@ impl MemoryBackend for FtsMemoryBackendV2 {
 
     fn delete_entry(&self, conn: &Connection, key: &str) -> Result<()> {
         ensure_fts_tables(conn)?;
-        conn.execute("DELETE FROM working_memory_fts_docs WHERE key = ?1", [key])?;
-        conn.execute("DELETE FROM working_memory_fts_index WHERE key = ?1", [key])?;
-        Ok(())
+        conn.execute_batch("SAVEPOINT fts_delete_entry;")?;
+        let res = (|| -> Result<()> {
+            conn.execute("DELETE FROM working_memory_fts_docs WHERE key = ?1", [key])?;
+            conn.execute("DELETE FROM working_memory_fts_index WHERE key = ?1", [key])?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT fts_delete_entry;")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT fts_delete_entry; RELEASE SAVEPOINT fts_delete_entry;",
+                );
+                Err(err)
+            }
+        }
+    }
+
+    fn search_entries(
+        &self,
+        conn: &Connection,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkingMemoryEntry>> {
+        ensure_fts_tables(conn)?;
+        let max_results = limit.max(1);
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            let mut entries = self.list_entries(conn)?;
+            entries.truncate(max_results);
+            return Ok(entries);
+        }
+
+        let tokens: Vec<String> = trimmed
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("\"{}\"*", t.replace('"', "\"\"")))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Query the actual FTS5 index with BM25 (key weighted 4x over content),
+        // trying AND first for precision and falling back to OR for broader recall.
+        let mut results = Vec::new();
+        for joiner in [" AND ", " OR "] {
+            let fts_query = tokens.join(joiner);
+            let mut stmt = conn.prepare(
+                "SELECT d.key, d.content, d.updated_at
+                 FROM working_memory_fts_index f
+                 JOIN working_memory_fts_docs d ON d.key = f.key
+                 WHERE working_memory_fts_index MATCH ?1
+                 ORDER BY bm25(working_memory_fts_index, 4.0, 1.0) ASC, d.updated_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![fts_query, max_results as i64], |row| {
+                    Ok(WorkingMemoryEntry {
+                        key: row.get(0)?,
+                        content: row.get(1)?,
+                        updated_at: parse_rfc3339(row.get::<_, String>(2)?, 2)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            if !rows.is_empty() {
+                results = rows;
+                break;
+            }
+            if tokens.len() == 1 {
+                break;
+            }
+        }
+
+        if results.is_empty() {
+            let entries = self.list_entries(conn)?;
+            return Ok(super::rank_entries_lexical(trimmed, entries, max_results));
+        }
+
+        Ok(results)
     }
 }
 
@@ -324,5 +414,22 @@ mod tests {
 
         assert_eq!(total_rows, 3);
         assert_eq!(active_rows, 1);
+    }
+
+    #[test]
+    fn fts_backend_searches_index_with_bm25_ranking() {
+        let conn = setup_conn();
+        let backend = FtsMemoryBackendV2::new();
+
+        backend
+            .set_entry(&conn, "squidling-notes", "Activation steering moved to squidling")
+            .unwrap();
+        backend
+            .set_entry(&conn, "tea-recipe", "Brew oolong at 85C for three minutes")
+            .unwrap();
+
+        let hits = backend.search_entries(&conn, "squidling steering", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, "squidling-notes");
     }
 }

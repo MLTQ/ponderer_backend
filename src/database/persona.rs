@@ -151,14 +151,12 @@ impl AgentDatabase {
         self.set_state("last_reflection_time", &time.to_rfc3339())
     }
 
-    /// Save a character card (only keeps one at a time)
+    /// Save a character card atomically (only keeps one at a time)
     pub fn save_character_card(&self, card: &CharacterCard) -> Result<()> {
-        let conn = self.lock_conn()?;
-        // Delete any existing character card
-        conn.execute("DELETE FROM character_cards", [])?;
-
-        // Insert the new one
-        conn.execute(
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM character_cards", [])?;
+        tx.execute(
             "INSERT INTO character_cards (id, imported_at, format, original_data, derived_prompt, name, description)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -171,6 +169,7 @@ impl AgentDatabase {
                 card.description
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

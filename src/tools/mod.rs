@@ -534,6 +534,12 @@ impl ToolRegistry {
         };
 
         // Check the host minimum (skip only if the user granted a session approval).
+        // When a tool declares explicit semantic effects (all protocol-v1 plugins, etc.),
+        // Loose mode ONLY auto-approves if every declared effect is strictly local —
+        // never auto-approving network, camera, microphone, outbound, or unknown effects
+        // even if the tool sets category="shell" or "file_system" (e.g. remote SSH tools).
+        // Legacy built-in local tools without explicit effect declarations fall back to
+        // their FileSystem/Shell category.
         let has_only_local_effects = !effect_policy.effects.is_empty()
             && effect_policy.effects.iter().all(|effect| {
                 matches!(
@@ -544,11 +550,15 @@ impl ToolRegistry {
                         | effect_policy::EFFECT_PLUGIN_DRAFT_WRITE
                 )
             });
+        let local_effect_eligible = if effect_policy.effects.is_empty() {
+            matches!(category, ToolCategory::FileSystem | ToolCategory::Shell)
+        } else {
+            has_only_local_effects
+        };
         let loose_local_ok = ctx.auto_approve_local
             && effect_policy.approval == ToolApprovalMinimum::Autonomous
             && !effect_policy.is_outbound_action()
-            && (matches!(category, ToolCategory::FileSystem | ToolCategory::Shell)
-                || has_only_local_effects);
+            && local_effect_eligible;
         if effect_policy.requires_approval(ctx.autonomous) && !session_ok && !loose_local_ok {
             let scope = match effect_policy.approval {
                 ToolApprovalMinimum::Always => "for this effect",
@@ -581,11 +591,32 @@ impl ToolRegistry {
             }
         }
 
+        if let safety::SafetyVerdict::Block(reason) = safety::validate_input(&call.arguments) {
+            return ToolCallResult {
+                name: call.name.clone(),
+                output: ToolOutput::Error(format!("Input validation failed: {}", reason)),
+            };
+        }
+
         // Execute after reserving. A failed/ambiguous response keeps its slot:
         // only the remote system can know whether dispatch caused a side effect.
         let output = match tool.execute(call.arguments.clone(), ctx).await {
+            Ok(ToolOutput::Error(err)) => {
+                if let safety::SafetyVerdict::Block(reason) = safety::detect_leaks(&err) {
+                    ToolOutput::Error(format!("Tool error redacted by safety filter: {}", reason))
+                } else {
+                    ToolOutput::Error(err)
+                }
+            }
             Ok(output) => output,
-            Err(e) => ToolOutput::Error(format!("Tool execution failed: {}", e)),
+            Err(e) => {
+                let msg = format!("Tool execution failed: {}", e);
+                if let safety::SafetyVerdict::Block(reason) = safety::detect_leaks(&msg) {
+                    ToolOutput::Error(format!("Tool error redacted by safety filter: {}", reason))
+                } else {
+                    ToolOutput::Error(msg)
+                }
+            }
         };
         ToolCallResult {
             name: call.name.clone(),

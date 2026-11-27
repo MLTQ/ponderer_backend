@@ -6,7 +6,36 @@ impl AgentDatabase {
     /// Transactional and repeatable for both fresh databases and pre-Loose installs.
     pub(super) fn migrate_continuity_schema(&self) -> Result<()> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
+        // Fast read-only check so opening an already-migrated DB does not acquire a write lock.
+        let already_migrated = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            == 1
+            && conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                >= 2
+            && conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='agent_intentions'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .map(|sql| sql.contains("'self_authored'"))
+                .unwrap_or(false);
+        if already_migrated {
+            return Ok(());
+        }
+
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY);",
         )?;

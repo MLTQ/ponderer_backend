@@ -58,6 +58,12 @@ impl AgentDatabase {
     /// Create or open the database
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
         let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
         let db = Self {
             conn: Mutex::new(conn),
             memory_backend: Box::new(KvMemoryBackend::new()),

@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock};
 
@@ -42,19 +42,23 @@ impl ProcessRegistry {
     }
 
     pub async fn start(&self, command: &str, working_directory: &str) -> Result<ProcessInfo> {
-        let mut child = Command::new("/bin/sh")
-            .arg("-c")
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
             .arg(command)
             .current_dir(working_directory)
+            .kill_on_drop(true)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "Failed to spawn background process in '{}'",
-                    working_directory
-                )
-            })?;
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+        crate::tools::safety::scrub_sensitive_env(&mut cmd);
+
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "Failed to spawn background process in '{}'",
+                working_directory
+            )
+        })?;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -75,10 +79,26 @@ impl ProcessRegistry {
             child: Mutex::new(child),
         });
 
-        self.processes
-            .write()
-            .await
-            .insert(process_id, managed.clone());
+        {
+            let mut processes = self.processes.write().await;
+            processes.insert(process_id, managed.clone());
+            // Cap retained exited processes so long-running sessions don't leak memory.
+            const MAX_RETAINED_PROCESSES: usize = 64;
+            if processes.len() > MAX_RETAINED_PROCESSES {
+                let mut exited: Vec<(String, DateTime<Utc>)> = Vec::new();
+                for (id, proc_ref) in processes.iter() {
+                    let guard = proc_ref.info.read().await;
+                    if guard.status != "running" {
+                        exited.push((id.clone(), guard.started_at));
+                    }
+                }
+                exited.sort_by_key(|(_, started)| *started);
+                let to_remove = processes.len().saturating_sub(MAX_RETAINED_PROCESSES);
+                for (id, _) in exited.into_iter().take(to_remove) {
+                    processes.remove(&id);
+                }
+            }
+        }
 
         if let Some(stdout) = stdout {
             spawn_output_reader(managed.clone(), stdout, None);
@@ -124,6 +144,16 @@ impl ProcessRegistry {
 
         {
             let mut child = process.child.lock().await;
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                // Kill the entire process group so grandchildren spawned by /bin/sh are not orphaned.
+                unsafe {
+                    extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    let _ = kill(-(pid as i32), 9);
+                }
+            }
             child
                 .start_kill()
                 .with_context(|| format!("Failed to stop background process {}", process_id))?;
@@ -146,13 +176,21 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut lines = BufReader::new(reader).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let segment = match prefix {
-                Some(prefix) => format!("{prefix}{line}\n"),
-                None => format!("{line}\n"),
-            };
-            append_output(&process, &segment).await;
+        use tokio::io::AsyncReadExt;
+        let mut reader = BufReader::new(reader);
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let chunk = String::from_utf8_lossy(&buf[..n]);
+                    let segment = match prefix {
+                        Some(prefix) => format!("{prefix}{chunk}"),
+                        None => chunk.into_owned(),
+                    };
+                    append_output(&process, &segment).await;
+                }
+            }
         }
     });
 }

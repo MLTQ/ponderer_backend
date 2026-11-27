@@ -176,8 +176,8 @@ impl AgentDatabase {
         }
         let conn = self.lock_conn()?;
         let (key_count, total_bytes, existing_bytes) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(LENGTH(value_json)), 0),
-                    COALESCE(MAX(CASE WHEN key = ?2 THEN LENGTH(value_json) END), 0)
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(value_json AS BLOB))), 0),
+                    COALESCE(MAX(CASE WHEN key = ?2 THEN LENGTH(CAST(value_json AS BLOB)) END), 0)
              FROM plugin_state WHERE plugin_id = ?1",
             params![plugin_id, key],
             |row| {
@@ -705,8 +705,9 @@ fn apply_plugin_state_mutations_in_transaction(
 
     let mut projected = HashMap::<String, usize>::new();
     {
-        let mut statement = transaction
-            .prepare("SELECT key, LENGTH(value_json) FROM plugin_state WHERE plugin_id = ?1")?;
+        let mut statement = transaction.prepare(
+            "SELECT key, LENGTH(CAST(value_json AS BLOB)) FROM plugin_state WHERE plugin_id = ?1",
+        )?;
         let rows = statement.query_map([plugin_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;

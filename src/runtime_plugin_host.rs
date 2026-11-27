@@ -1041,6 +1041,19 @@ impl RuntimePluginHost {
         let result = match call_result {
             Ok(result) => result,
             Err(error) => {
+                if let Some(app_error) = error.downcast_ref::<PluginApplicationError>() {
+                    tracing::warn!(
+                        "Runtime plugin '{}' tool '{}' returned application error ({}): {}",
+                        plugin_id,
+                        tool_name,
+                        app_error.code,
+                        app_error.message
+                    );
+                    return Ok(ToolOutput::Error(format!(
+                        "{}: {}",
+                        app_error.code, app_error.message
+                    )));
+                }
                 self.deactivate_failed_plugin(plugin_id, &error).await;
                 anyhow::bail!(
                     "Runtime plugin '{}' could not complete '{}'; its process was reset to the durable state boundary: {}",
@@ -1202,6 +1215,7 @@ impl RuntimePluginHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::tools::safety::scrub_sensitive_env(&mut process);
 
         let mut child = process.spawn().map_err(|error| {
             RuntimePluginStartFailure::Retryable(
@@ -1625,17 +1639,15 @@ impl RuntimePluginHost {
             .await
             .with_context(|| format!("Failed to flush runtime plugin request for '{}'", method))?;
 
+        const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
         let mut ignored_non_json = 0usize;
         let response: RuntimePluginRpcResponse = loop {
-            let mut response_line = String::new();
-            let bytes_read = client
-                .stdout
-                .read_line(&mut response_line)
+            let response_line = read_bounded_rpc_line(&mut client.stdout, MAX_RPC_LINE_BYTES)
                 .await
                 .with_context(|| {
                     format!("Failed to read runtime plugin response for '{}'", method)
                 })?;
-            if bytes_read == 0 {
+            let Some(response_line) = response_line else {
                 if let Ok(Some(status)) = client.child.try_wait() {
                     anyhow::bail!(
                         "Runtime plugin process exited ({}) while waiting for '{}'",
@@ -1647,7 +1659,7 @@ impl RuntimePluginHost {
                     "Runtime plugin process closed stdout while waiting for '{}'",
                     method
                 );
-            }
+            };
 
             let trimmed = response_line.trim();
             if trimmed.is_empty() {
@@ -1691,7 +1703,10 @@ impl RuntimePluginHost {
                 code: "plugin_error".to_string(),
                 message: "runtime plugin call failed".to_string(),
             });
-            anyhow::bail!("{}: {}", error.code, error.message);
+            return Err(anyhow::Error::new(PluginApplicationError {
+                code: error.code,
+                message: error.message,
+            }));
         }
 
         Ok(response.result.unwrap_or(Value::Null))
@@ -1707,7 +1722,65 @@ impl RuntimePluginHost {
             || message.contains("failed to read runtime plugin response")
             || message.contains("process exited")
             || message.contains("connection reset by peer")
+            || message.contains("exceeded max rpc line length")
     }
+}
+
+#[derive(Debug)]
+struct PluginApplicationError {
+    code: String,
+    message: String,
+}
+
+impl std::fmt::Display for PluginApplicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for PluginApplicationError {}
+
+async fn read_bounded_rpc_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(newline_idx) = available.iter().position(|&b| b == b'\n') {
+            let take = newline_idx + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Runtime plugin response exceeded max RPC line length ({max_bytes} bytes)"),
+                ));
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Runtime plugin response exceeded max RPC line length ({max_bytes} bytes)"),
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    String::from_utf8(buf).map(Some).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Runtime plugin stdout was not valid UTF-8: {err}"),
+        )
+    })
 }
 
 fn plugin_settings_value(config: &AgentConfig, plugin_id: &str) -> Value {
@@ -3191,6 +3264,9 @@ mod tests {
         let host = Arc::new(RuntimePluginHost::with_catalog(catalog));
         let tools = Arc::new(ToolRegistry::new());
         let mut config = AgentConfig::default();
+        config
+            .plugin_settings
+            .insert(package_id.to_string(), json!({"enabled": true}));
 
         host.apply_config(&config, tools.clone()).await.unwrap();
         let failed = host.statuses().await.remove(0);
@@ -3206,7 +3282,7 @@ mod tests {
 
         config
             .plugin_settings
-            .insert(package_id.to_string(), json!({"revision": 2}));
+            .insert(package_id.to_string(), json!({"enabled": true, "revision": 2}));
         host.apply_config(&config, tools).await.unwrap();
         let retried = host.statuses().await.remove(0);
         assert_eq!(retried.state, PluginRuntimeState::Failed);

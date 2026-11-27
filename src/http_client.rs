@@ -1,7 +1,7 @@
 use std::time::Duration;
 
-/// Default deadline for ordinary backend HTTP requests, including LLM calls.
-pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default deadline for ordinary backend HTTP requests, including external LLM calls.
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn build_llm_http_client(_api_url: &str, _model: &str) -> reqwest::Client {
     build_http_client_with_timeout(Some(DEFAULT_HTTP_REQUEST_TIMEOUT))
@@ -44,7 +44,7 @@ fn attempt_build(
     timeout: Option<Duration>,
     no_proxy: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }
