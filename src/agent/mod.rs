@@ -103,7 +103,6 @@ const OODA_PACKET_CONTEXT_MAX_CHARS: usize = 1400;
 const CHAT_WORKING_MEMORY_MAX_CHARS: usize = 2200;
 const PROMPT_CONTRIBUTION_TIMEOUT_MS: u64 = 350;
 const ORIENTATION_MODEL_TIMEOUT_SECS: u64 = 8;
-const LOCAL_ORIENTATION_MODEL_TIMEOUT_SECS: u64 = 120;
 const ORIENTATION_ATTEMPT_COOLDOWN_SECS: u64 = 60;
 const ORIENTATION_VISION_TIMEOUT_SECS: u64 = 8;
 const DREAM_MODEL_TIMEOUT_SECS: u64 = 90;
@@ -2997,11 +2996,7 @@ impl Agent {
 
         let orientation = {
             let engine = self.orientation_engine.read().await;
-            let deadline = if config_snapshot.llm_model == crate::affect_lab::LOCAL_MODEL_ALIAS {
-                LOCAL_ORIENTATION_MODEL_TIMEOUT_SECS
-            } else {
-                ORIENTATION_MODEL_TIMEOUT_SECS
-            };
+            let deadline = ORIENTATION_MODEL_TIMEOUT_SECS;
             let result = tokio::select! {
                 result = timeout(Duration::from_secs(deadline), engine.orient(context)) => result,
                 _ = self.wait_for_wake_or_timeout(Duration::from_secs(deadline)) => {
@@ -8478,7 +8473,7 @@ mod tests {
         let config = AgentConfig {
             database_path: temporary.path().join("fixture.db").display().to_string(),
             llm_api_url: format!("http://{address}"),
-            llm_model: crate::affect_lab::LOCAL_MODEL_ALIAS.into(),
+            llm_model: "fixture-model".into(),
             ..Default::default()
         };
         let (event_tx, _) = flume::unbounded();

@@ -20,9 +20,6 @@ pub fn scaffold_echo(text: &str) -> bool {
 }
 
 pub fn failure_notice(error_chain: &str) -> String {
-    if error_chain.contains("GGML_CUDA_FA_ALL_QUANT") {
-        return "The selected CUDA engine cannot run your Q4_1 KV cache on GPU. In Settings → Model connection, stop the local runtime, choose ‘Use detected CUDA engine’, scan/select the GPU, then load the model and use it for this session. A compatible build needs GGML_CUDA_FA_ALL_QUANTS=ON; retrying with the same engine will not fix this. Your context and quantization settings have not been reduced.".into();
-    }
     format!(
         "This turn stopped because the model call failed. Error: {}. Check the model connection before retrying.",
         super::truncate_for_event(error_chain, 500)
@@ -101,12 +98,10 @@ pub fn contextual_history(context: &str, history: &[Message]) -> Vec<Message> {
 mod tests {
     use super::*;
     #[test]
-    fn incompatible_engine_error_explains_recovery_instead_of_promising_a_retry() {
-        let notice = failure_notice("LLM API 503: rebuild with GGML_CUDA_FA_ALL_QUANTS=ON");
-        assert!(notice.contains("Settings"));
-        assert!(notice.contains("Use detected CUDA engine"));
-        assert!(notice.contains("same engine will not fix"));
-        assert!(!notice.contains("retry immediately"));
+    fn failure_notice_includes_truncated_error_details() {
+        let notice = failure_notice("LLM API 503: upstream unavailable");
+        assert!(notice.contains("LLM API 503: upstream unavailable"));
+        assert!(notice.contains("Check the model connection before retrying."));
     }
     fn message(id: &str, role: &str, content: &str) -> ChatMessage {
         ChatMessage {

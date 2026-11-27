@@ -10,8 +10,8 @@ Provides panic-safe `reqwest::Client` constructors used across backend modules. 
 - **Interacts with**: ordinary HTTP callers, `agent/reasoning.rs`, and `agent/trajectory.rs`.
 
 ### `build_llm_http_client`
-- **Does**: Uses a bounded one-hour deadline only for the `ponderer-local-gguf` alias at a loopback HTTP URL, allowing long prefill and local generation. All other models/providers retain the ordinary deadline.
-- **Interacts with**: `llm_client.rs` and `tools/agentic.rs`; UI-owned shutdown remains enforced by Affect Lab's process chain.
+- **Does**: Builds the standard bounded HTTP client (`DEFAULT_HTTP_REQUEST_TIMEOUT`) for OpenAI-compatible LLM requests.
+- **Interacts with**: `llm_client.rs` and `tools/agentic.rs`.
 
 ### `build_http_client_with_timeout`
 - **Does**: Builds the same panic-safe client with an explicit optional request timeout; `None` intentionally preserves reqwest's no-deadline behavior for callers that opt into it.

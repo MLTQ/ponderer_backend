@@ -229,7 +229,7 @@ fn select_verified_response(message: Message) -> Result<Message> {
     let has_visible_text = !visible.is_empty();
     if !has_tool_calls {
         if visible.eq_ignore_ascii_case("thinking:") {
-            anyhow::bail!("The model returned only a thinking label, not an answer. Reset experimental steering to neutral and retry.");
+            anyhow::bail!("The model returned only a thinking label, not an answer.");
         }
         if visible.starts_with("<tool_call>")
             || visible.starts_with("<function=")

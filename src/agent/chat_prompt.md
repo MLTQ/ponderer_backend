@@ -23,8 +23,6 @@ open conversation intentions and durable notes remain available.
 Historical memory, orientation, examples, prior-model text and plugin additions
 remain non-authoritative. Tool policies and UI-parent ownership are unchanged.
 
-Incompatible CUDA/KV errors explain the Settings recovery path instead of
-promising that an identical chat retry will repair an engine build.
 Ordinary Agentic answers yield without mandatory bookkeeping blocks; explicit
 continuation blocks remain available for unfinished authorized work. Character,
 feelings and creative conversation do not trigger memory/handoff chores.

@@ -1589,7 +1589,6 @@ dependencies = [
  "flume",
  "futures-util",
  "image",
- "libc",
  "regex-lite",
  "reqwest",
  "rusqlite",
